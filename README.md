@@ -11,38 +11,36 @@
 
 ## Скрипты
 
-Лежат в [`scripts/`](./scripts/), без внешних зависимостей.
+Лежат в [`scripts/`](./scripts/), без внешних зависимостей. По одному меню на ОС: диагностика, снимок сети, проверка папок без запуска и откат.
 
-### Windows (PowerShell 5.1 / 7+)
+### Windows
+
+Скачай `zond-windows.bat` и `zond-windows.ps1` в одну папку и дважды кликни **`zond-windows.bat`** — откроется меню `[0–4]`.
 
 ```powershell
-# сверка хэша
-Get-FileHash -Algorithm SHA256 .\scripts\windows\zond-probe.ps1
+# сверка хэшей
+Get-FileHash -Algorithm SHA256 .\scripts\zond-windows.ps1, .\scripts\zond-windows.bat
 
-# снимок сети до правок
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\zond-probe.ps1 -SaveBaseline
-
-# диагностика (создаст zond-report.json)
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\zond-probe.ps1
+# запуск без меню (при желании)
+.\scripts\zond-windows.ps1 -Mode probe
+.\scripts\zond-windows.ps1 -Mode baseline
+.\scripts\zond-windows.ps1 -Mode scan -TargetPath "C:\Downloads\zapret"
+.\scripts\zond-windows.ps1 -Mode rollback
 ```
-
-Рядом есть `zond-probe.bat` под двойной клик.  
-Откат: `scripts\windows\zond-rollback.ps1`.  
-Проверка папки без запуска: `scripts\windows\zond-scan.ps1 -TargetPath "C:\Downloads\zapret"`.
 
 ### Linux
 
+Один файл **`zond-linux.sh`** — запусти без флагов, чтобы открыть меню `[0–4]`:
+
 ```bash
 (cd scripts && sha256sum -c SHA256SUMS.txt)
-chmod +x scripts/linux/*.sh
-./scripts/linux/zond-probe.sh --save-baseline
-./scripts/linux/zond-probe.sh
+chmod +x scripts/zond-linux.sh
+./scripts/zond-linux.sh
 ```
 
-Откат: `bash scripts/linux/zond-rollback.sh`.  
-Проверка папки/файла: `bash scripts/linux/zond-scan.sh ~/Downloads/zapret`.
+Флаги для запуска напрямую: `--probe`, `--save-baseline`, `--scan <путь>`, `--rollback`.
 
-Для честного замера провайдера запускайте скрипт с выключенным VPN/TUN. Полученный `zond-report.json` (не сам `.ps1`/`.sh`) потом загружается во вкладку «Рентген сети».
+Для честного замера провайдера запускайте диагностику с выключенным VPN/TUN. Разбор и итог выводятся прямо в консоль, а копия `zond-report.json` сохраняется в папку `Загрузки\zond\` (Linux: `~/Downloads/zond/`).
 
 ## Веб-интерфейс локально
 
@@ -62,16 +60,12 @@ npm start
 
 Загруженные файлы разбираются в памяти и никуда не сохраняются. В отчёте есть «Анонимная сводка» без личных адресов.
 
-## SHA-256 v1.2.1 (`scripts/SHA256SUMS.txt`)
+## SHA-256 v1.2.3 (`scripts/SHA256SUMS.txt`)
 
 ```text
-4402ef9f2867898678195f14d088bd2cf3fc2c46c955243fe172ab634e4237ec  windows/zond-probe.ps1
-b0f615b428376aa8c2d16010953cc2e78199ca566146a09751c8d9cf9b881f47  windows/zond-probe.bat
-c2c9bd47f0bbe77b7fe31fdacee84ccccaf3aa3b1aa284b6e32ccdbe483890a8  windows/zond-scan.ps1
-58b7d2bfa8112e733ed108f91ab6a766501b0ce086094595ea363ac2bc2fe0cb  windows/zond-rollback.ps1
-258f4210b1eab8cc698c57db00fe9252e7c4aaa2a3cf352370e2c8bc959b9c9e  linux/zond-probe.sh
-6c954261109eb37fcc9214fa926716f413dd1aaac9120a1dea8c576110aaf294  linux/zond-scan.sh
-672c57aeb2963cf1e8146466464d0d805097b7efa6b1af9ea8bc7145fa58a7c2  linux/zond-rollback.sh
+15c1e0b566c6b0c5f503bf5b036f6f1044fecaa27a33a53684cf93b3be67b4b7  zond-windows.ps1
+44ce18344b2afe3503fdf6b10094322568d8defa4cd0a728c2b708e0e6768990  zond-windows.bat
+50f8121f61c88a3edfc27419408c2d27ba214725860d4d33102e49b4fa685a75  zond-linux.sh
 ```
 
 ## Лицензия

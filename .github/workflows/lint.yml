@@ -1,0 +1,90 @@
+name: Lint scripts
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "scripts/**"
+      - ".github/workflows/lint.yml"
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/workflows/lint.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: Shell (bash -n + ShellCheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Bash syntax
+        run: bash -n scripts/zond-linux.sh
+
+      - name: Run ShellCheck (errors)
+        uses: ludeeus/action-shellcheck@master
+        with:
+          scandir: ./scripts
+          severity: error
+          additional_arguments: "-x"
+
+      - name: Verify embedded Python syntax
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib, re
+          sh = pathlib.Path("scripts/zond-linux.sh").read_text(encoding="utf-8")
+          blocks = re.findall(r"python3\b[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", sh, re.S)
+          assert blocks, "No embedded python blocks found"
+          for idx, b in enumerate(blocks, 1):
+              ast.parse(b)
+              print(f"python block {idx}: OK ({len(b.splitlines())} lines)")
+          PY
+
+  psscriptanalyzer:
+    name: PowerShell (parser + PSScriptAnalyzer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify UTF-8 BOM and syntax parser
+        shell: pwsh
+        run: |
+          $path = "scripts/zond-windows.ps1"
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+            Write-Error "zond-windows.ps1 must stay UTF-8 with BOM for Windows PowerShell 5.1"
+            exit 1
+          }
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$tokens, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | Format-Table -AutoSize
+            exit 1
+          }
+          Write-Host "PowerShell AST parse: OK"
+
+      - name: Run PSScriptAnalyzer (errors)
+        shell: pwsh
+        run: |
+          Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
+          $issues = Invoke-ScriptAnalyzer -Path "scripts/zond-windows.ps1" -Severity Error
+          if ($issues) {
+            $issues | Format-Table -AutoSize
+            exit 1
+          }
+          Write-Host "PSScriptAnalyzer (Error): OK"
+
+  checksums:
+    name: Verify SHA256SUMS.txt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check SHA-256 sums
+        working-directory: scripts
+        run: sha256sum -c SHA256SUMS.txt

@@ -1,8 +1,0 @@
-{
-  "name": "RelayBot — Панель Relaxin VNP",
-  "description": "Панель управления Telegram-ботом Relaxin VNP, серверами 3x-ui, подписками, тарифами, платёжным шлюзом Platega и личным кабинетом клиентов.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}

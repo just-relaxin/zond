@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # zond v1.3 — Linux
 # Диагностика зомби-подключений и сети прямо в терминале, снимок, проверка папок и откат.
-# Отчёт сохраняется в ~/Downloads/zond/zond-report.json.
-# Флаги: --probe | --save-baseline | --scan <путь> | --rollback | --deep | --long-stream [сек] | --fix (без флагов — меню)
+# Отчёт сохраняется в ~/Downloads/zond/zond-report.json (+ zond-deep-report.json, zond-kernel-report.json, zond-summary.md).
+# Флаги: --probe | --full | --save-baseline | --scan <путь> | --rollback | --deep | --kernel | --offline-scan [путь] | --long-stream [сек] | --fix (без флагов — меню)
 
 set -u
 BACKUP_DIR="${HOME}/.zond/backup"
@@ -20,6 +20,21 @@ zond_out_dir() {
   printf '%s' "${out_dir}"
 }
 
+ZOND_BAD_HOSTS_RE='(sberbank|tbank|tinkoff|gosuslugi|vtb|alfabank|kaspersky|drweb|eset|virustotal|github\.com)'
+
+zond_json_esc() {
+  local s="${1:-}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; print(json.dumps(sys.argv[1], ensure_ascii=False)[1:-1])' "${s}" 2>/dev/null && return 0
+  fi
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "${s}"
+}
+
 zond_collect_state() {
   HOSTS_HASH="missing"
   HOSTS_LINES=0
@@ -27,7 +42,7 @@ zond_collect_state() {
   if [ -f /etc/hosts ]; then
     HOSTS_HASH="$(sha256sum /etc/hosts | awk '{print substr($1,1,12)}')"
     HOSTS_LINES="$(grep -cve '^[[:space:]]*$' -e '^[[:space:]]*#' /etc/hosts 2>/dev/null || true)"
-    HOSTS_HIJACK="$(grep -Eci '^[[:space:]]*[^#].*\b(sberbank|tbank|tinkoff|gosuslugi|vtb|alfabank|kaspersky|drweb|eset|github\.com)\b' /etc/hosts 2>/dev/null || true)"
+    HOSTS_HIJACK="$(grep -Eci "^[[:space:]]*[^#].*\\b${ZOND_BAD_HOSTS_RE}\\b" /etc/hosts 2>/dev/null || true)"
     HOSTS_LINES="${HOSTS_LINES:-0}"
     HOSTS_HIJACK="${HOSTS_HIJACK:-0}"
   fi
@@ -200,7 +215,7 @@ zond_probe() {
       while IFS='|' read -r p_addr p_port p_proc; do
         [ -z "${p_port}" ] && continue
         [ -n "${PORTS_JSON}" ] && PORTS_JSON="${PORTS_JSON},"
-        PORTS_JSON="${PORTS_JSON}{\"port\":${p_port},\"bindAddress\":\"${p_addr}\",\"processName\":\"${p_proc}\",\"authRequired\":false}"
+        PORTS_JSON="${PORTS_JSON}{\"port\":${p_port},\"bindAddress\":\"$(zond_json_esc "${p_addr}")\",\"processName\":\"$(zond_json_esc "${p_proc}")\",\"authRequired\":false}"
         if [ "${p_addr}" = "127.0.0.1" ] || [ "${p_addr}" = "[::1]" ] || [ "${p_addr}" = "::1" ]; then
           PORTS_TEXT="${PORTS_TEXT}  [ok] ${p_addr}:${p_port} (${p_proc}) — только localhost\n"
         else
@@ -325,8 +340,10 @@ zond_probe() {
     else
       stop_dots "[1/2] Поток 2 МБ (Cloudflare, лимит 8 сек)" 1
     fi
-    STAGE_JSON="$(printf '[{"stage":"0_tcp","label":"TCP + TLS","bytesTarget":1,"bytesReceived":1,"latencyMs":%s,"status":"ok","note":"Рукопожатие"},{"stage":"16kb","label":"16 КБ","bytesTarget":16384,"bytesReceived":%s,"latencyMs":%s,"status":"%s","note":"Порог заморозки ТСПУ"},{"stage":"64kb","label":"64 КБ","bytesTarget":65536,"bytesReceived":%s,"latencyMs":%s,"status":"%s","note":"Устойчивость потока"},{"stage":"2mb","label":"2 МБ","bytesTarget":2097152,"bytesReceived":%s,"latencyMs":%s,"status":"%s","note":"Полный отрезок"}]' \
-      "${MS}" "${DL:-0}" "${MS}" "${ST16}" "${DL:-0}" "${MS}" "${ST64}" "${DL:-0}" "${MS}" "${ST2M}")"
+    ST0="timeout"; B0=0
+    if [ "${DL:-0}" -gt 0 ]; then ST0="ok"; B0=1; fi
+    STAGE_JSON="$(printf '[{"stage":"0_tcp","label":"TCP + TLS","bytesTarget":1,"bytesReceived":%s,"latencyMs":%s,"status":"%s","note":"Рукопожатие"},{"stage":"16kb","label":"16 КБ","bytesTarget":16384,"bytesReceived":%s,"latencyMs":%s,"status":"%s","note":"Порог заморозки ТСПУ"},{"stage":"64kb","label":"64 КБ","bytesTarget":65536,"bytesReceived":%s,"latencyMs":%s,"status":"%s","note":"Устойчивость потока"},{"stage":"2mb","label":"2 МБ","bytesTarget":2097152,"bytesReceived":%s,"latencyMs":%s,"status":"%s","note":"Полный отрезок"}]' \
+      "${B0}" "${MS}" "${ST0}" "${DL:-0}" "${MS}" "${ST16}" "${DL:-0}" "${MS}" "${ST64}" "${DL:-0}" "${MS}" "${ST2M}")"
     STREAM_TEXT="$(printf '  16 КБ: %s | 64 КБ: %s | 2 МБ: %s (%s байт, %s ms)' "${ST16}" "${ST64}" "${ST2M}" "${DL:-0}" "${MS}")"
   fi
 
@@ -353,7 +370,7 @@ zond_probe() {
   HAS_LEAK_FAIL=0
 
   if command -v ip >/dev/null 2>&1; then
-    if [ "${VPN_DETECTED}" -eq 1 ] && ip -6 route show default 2>/dev/null | grep -q 'default'; then
+    if [ "${VPN_DETECTED}" -eq 1 ] && ip -6 route show default 2>/dev/null | grep -E '^default\b' | grep -vqE 'dev (tun|tap|wg|amnezia|mihomo|sing|Meta|tailscale|zt|utun)'; then
       IPV6_LEAK="true"
     fi
   fi
@@ -426,8 +443,6 @@ ok_s, src, sms, mapped = stun_probe("stun.rtc.yandex.net", 3478)
 ok_cf, src_cf, sms_cf, mapped_cf = stun_probe("stun.cloudflare.com", 3478)
 if not ok_s and ok_cf:
     ok_s, src, sms, mapped = True, f"{src_cf} (резерв; Яндекс не ответил)", sms_cf, mapped_cf
-elif ok_cf and not ok_s:
-    ok_s = True
 
 https_ip = None
 try:
@@ -634,6 +649,7 @@ dmd_ok, dmd_ms = tls_ok("latency.discord.media", 443)
 rtc_ok = bool(dgw_ok and dws_ok and dmd_ok and ok_s)
 
 quic_ok, quic_ms = False, None
+qs = None
 try:
     qs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     qs.settimeout(2.0)
@@ -646,9 +662,14 @@ try:
     if qresp:
         quic_ok = True
         quic_ms = int((time.time() - t_q) * 1000)
-    qs.close()
 except Exception:
     pass
+finally:
+    if qs is not None:
+        try:
+            qs.close()
+        except Exception:
+            pass
 
 doh_reach, doh_ep = False, ""
 for durl, dhost in [("https://dns.google/resolve?name=ya.ru&type=A", "dns.google"), ("https://cloudflare-dns.com/dns-query?name=ya.ru&type=A", "cloudflare-dns.com")]:
@@ -739,7 +760,8 @@ PYEOF
     fi
   fi
 
-  OS_VER="$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' | tr -d '\\' || uname -sr)"
+  OS_VER="$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' | tr -d '\\' || true)"
+  [ -z "${OS_VER}" ] && OS_VER="$(uname -sr 2>/dev/null || echo unknown)"
   DNS_LIST_SAFE="$(printf '%s' "${DNS_LIST}" | tr -d '"\\')"
   HOSTS_STATUS="ok"; [ "${HOSTS_HIJACK:-0}" -gt 0 ] && HOSTS_STATUS="changed"
   PROXY_STATUS="ok"; [ "${PROXY_MODE}" != "none" ] && PROXY_STATUS="changed"
@@ -761,7 +783,7 @@ PYEOF
   echo ""
   echo "================ ИТОГ ================"
   if [ "${HAS_ZOMBIE}" -eq 1 ] || [ "${LAN_EXPOSED}" -eq 1 ]; then
-    echo "Найдены реальные хвосты, утечка UDP/WebRTC или признаки подмены — проверь строки [!] ниже (откат: пункт 4)."
+    echo "Найдены реальные хвосты, утечка UDP/WebRTC или признаки подмены — проверь строки [!] ниже (откат: пункт 5)."
   elif [ "${STREAM_BROKEN}" -eq 1 ]; then
     echo "Поток обрывается — похоже на фильтрацию или сбой маршрута."
   elif [ "${VPN_DETECTED}" -eq 1 ]; then
@@ -881,7 +903,7 @@ PYEOF
   echo "${RTC_LINE}"
   echo "${QUIC_LINE}"
   echo "${DOH_LINE}"
-  echo "  Удержание 3 мин: входит в пункт 4 (или --long-stream)"
+  echo "  Удержание 3 мин: запустится следом в пункте 1 (или --long-stream)"
 
   if [ -n "${DNS_CHECK_TEXT}" ]; then
     echo ""
@@ -902,14 +924,14 @@ PYEOF
 {
   "schemaVersion": "1.2",
   "platform": "linux",
-  "osVersion": "${OS_VER}",
+  "osVersion": "$(zond_json_esc "${OS_VER}")",
   "createdAt": "$(date -Iseconds)",
   "diff": [
     { "area": "hosts", "label": "Файл /etc/hosts", "before": "снимок", "after": "SHA:${HOSTS_HASH} (${HOSTS_LINES} стр., подмен: ${HOSTS_HIJACK})", "status": "${HOSTS_STATUS}", "culpritHint": "Сравните с ~/.zond/backup/hosts." },
-    { "area": "proxy", "label": "Системный прокси", "before": "none", "after": "${PROXY_MODE}", "status": "${PROXY_STATUS}", "culpritHint": "Если клиент закрыт, сбросьте режим на none." },
-    { "area": "dns", "label": "DNS (/etc/resolv.conf)", "before": "auto", "after": "${DNS_LIST_SAFE}", "status": "ok", "culpritHint": "Проверьте отсутствие чужого локального DNS." },
-    { "area": "routes", "label": "Маршруты / интерфейсы", "before": "ok", "after": "${ROUTE_INFO}; TUN: ${TUN_IFACES}", "status": "ok", "culpritHint": "Проверьте split-маршруты и хвосты wg/tun." },
-    { "area": "firewall", "label": "nftables / iptables", "before": "none", "after": "${NFT_STATUS} / ${IPT_STATUS}", "status": "${NFT_STATUS_FLAG}", "culpritHint": "Остановите zapret перед полным сбросом." }
+    { "area": "proxy", "label": "Системный прокси", "before": "none", "after": "$(zond_json_esc "${PROXY_MODE}")", "status": "${PROXY_STATUS}", "culpritHint": "Если клиент закрыт, сбросьте режим на none." },
+    { "area": "dns", "label": "DNS (/etc/resolv.conf)", "before": "auto", "after": "$(zond_json_esc "${DNS_LIST_SAFE}")", "status": "ok", "culpritHint": "Проверьте отсутствие чужого локального DNS." },
+    { "area": "routes", "label": "Маршруты / интерфейсы", "before": "ok", "after": "$(zond_json_esc "${ROUTE_INFO}; TUN: ${TUN_IFACES}")", "status": "ok", "culpritHint": "Проверьте split-маршруты и хвосты wg/tun." },
+    { "area": "firewall", "label": "nftables / iptables", "before": "none", "after": "$(zond_json_esc "${NFT_STATUS} / ${IPT_STATUS}")", "status": "${NFT_STATUS_FLAG}", "culpritHint": "Остановите zapret перед полным сбросом." }
   ],
   "openPorts": ${PORTS_JSON},
   "dnsLeak": ${DNS_LEAK},
@@ -922,7 +944,7 @@ PYEOF
     "discordRtcOk": ${DISCORD_RTC_OK},
     "quicUdp443Ok": ${QUIC_OK},
     "dohReachable": ${DOH_REACH_OK},
-    "udpNote": "${UDP_NOTE}"
+    "udpNote": "$(zond_json_esc "${UDP_NOTE}")"
   },
   "collateral": ${COLLATERAL_JSON},
   "antiCheats": [],
@@ -958,6 +980,9 @@ zond_scan() {
         if python3 - "${target}" "${tmp_zip_dir}" <<'PYEOF'
 import os, sys, zipfile
 zpath, outdir = sys.argv[1], os.path.abspath(sys.argv[2])
+MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_BYTES = 256 * 1024 * 1024
+total_bytes = 0
 with zipfile.ZipFile(zpath, "r") as zf:
     for i, info in enumerate(zf.infolist()):
         if info.is_dir():
@@ -969,9 +994,22 @@ with zipfile.ZipFile(zpath, "r") as zf:
         if not dest.startswith(outdir + os.sep):
             print(f"  [!] Попытка Zip-Slip в пути: {info.filename}")
             continue
+        if info.file_size > MAX_FILE_BYTES or total_bytes + info.file_size > MAX_TOTAL_BYTES:
+            print(f"  [!] Файл пропущен (защита от Zip-бомбы, лимит 64 МБ/файл, 256 МБ всего): {info.filename}")
+            continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
+        written = 0
         with zf.open(info, "r") as src, open(dest, "wb") as dst:
-            dst.write(src.read())
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_FILE_BYTES or total_bytes + written > MAX_TOTAL_BYTES:
+                    print(f"  [!] Прервана распаковка (Zip-бомба): {info.filename}")
+                    break
+                dst.write(chunk)
+        total_bytes += written
 PYEOF
         then
           scan_root="${tmp_zip_dir}"
@@ -990,8 +1028,18 @@ PYEOF
     local fhash
     fhash="$(sha256sum "${f}" | awk '{print $1}')"
     echo "[FILE] ${f}  SHA256:${fhash}"
+    if printf '%s' "${f}" | grep -qiE '\.(pdf|txt|doc|docx|png|jpg|zip|rar)\.(exe|msi|scr|bat|cmd|ps1|vbs|hta|js|lnk|pif|sh|elf|run)$'; then
+      hits=$((hits + 1))
+      echo "  [!] Двойное расширение файла — маскировка под документ/архив!"
+    fi
     if [ -x "${f}" ] || printf '%s' "${f}" | grep -qiE '\.(exe|dll|sys|elf|bin|so|AppImage)$'; then
       echo "  VT: https://www.virustotal.com/gui/file/${fhash}"
+    fi
+    local fsize=0
+    fsize="$(wc -c < "${f}" 2>/dev/null || echo 0)"
+    if [ "${fsize:-0}" -gt 2097152 ]; then
+      echo "  [i] Файл > 2 МБ — текстовые эвристики пропущены."
+      continue
     fi
     for rule in \
       "Установка Root CA / Минцифры|update-ca-certificates|/usr/local/share/ca-certificates/|trust[[:space:]]+anchor|russian trusted (root|sub)|mincifry|mincomsvyaz|минкомсвязь|минцифр|Сторонний Root CA (в т.ч. НУЦ Минцифры) позволяет перехватывать HTTPS." \
@@ -1011,7 +1059,7 @@ PYEOF
       local note="${rest##*|}"
       local regex="${rest%|*}"
       local matches
-      matches="$(grep -nEi "${regex}" "${f}" 2>/dev/null || true)"
+      matches="$(grep -nEI "${regex}" "${f}" 2>/dev/null || true)"
       if [ -n "${matches}" ]; then
         while IFS= read -r line; do
           hits=$((hits + 1))
@@ -1034,6 +1082,12 @@ PYEOF
 
 zond_rollback() {
   echo ""
+  local confirm_rb=""
+  read -r -p "Сбросить прокси GNOME, остановить zapret/nfqws/tpws, очистить DNS и восстановить /etc/hosts? (y/N): " confirm_rb
+  case "${confirm_rb}" in
+    y|Y|д|Д) ;;
+    *) echo "[zond] Откат отменён."; return 0 ;;
+  esac
   echo "[zond] Сброс системного прокси GNOME..."
   command -v gsettings >/dev/null 2>&1 && gsettings set org.gnome.system.proxy mode 'none' 2>/dev/null || true
 
@@ -1096,6 +1150,7 @@ def parse_host_port(addr):
 
 risky_dir_re = re.compile(r"^(/tmp/|/var/tmp/|/dev/shm/|/run/user/)")
 hidden_home_re = re.compile(r"^" + re.escape(home) + r"/\.[^/]+/")
+benign_hidden_re = re.compile(r"^" + re.escape(home) + r"/\.(local|nvm|cargo|rustup|vscode|vscode-server|pyenv|rbenv|sdkman|volta|config)/")
 susp_cmd_re = re.compile(r"(curl\s+.*\|\s*(sudo\s+)?(ba|z)?sh|wget\s+.*\|\s*(sudo\s+)?(ba|z)?sh|base64\s+-d|/dev/tcp/|\bnc\s+-e\b|bash\s+-i|python3?\s+-c\s+.*(urllib|requests|socket).*(exec|eval)|api\.telegram\.org/bot)", re.I)
 remote_re = re.compile(r"^(anydesk|teamviewer|rustdesk|x11vnc|vnc|vino|sshd|frpc|ngrok|chisel|cloudflared)", re.I)
 bad_ports = {4444, 5555, 1337, 6666, 6667, 9001, 31337, 12345, 2222}
@@ -1138,6 +1193,7 @@ listen_open.sort(key=lambda x: x["port"])
 
 # 2. Все процессы (/proc)
 susp_procs = []
+susp_proc_map = {}
 remote_tools = []
 my_pid = os.getpid()
 for entry in os.listdir("/proc"):
@@ -1170,7 +1226,7 @@ for entry in os.listdir("/proc"):
     if exe and risky_dir_re.match(exe):
         reasons.append("запуск из /tmp, /dev/shm или /run/user")
         sev = "danger"
-    elif exe and hidden_home_re.match(exe):
+    elif exe and hidden_home_re.match(exe) and not benign_hidden_re.match(exe):
         reasons.append("запуск из скрытой папки в $HOME")
         if sev != "danger":
             sev = "warning"
@@ -1178,7 +1234,23 @@ for entry in os.listdir("/proc"):
         reasons.append("подозрительная команда")
         sev = "danger"
     if reasons:
-        susp_procs.append({"name": comm, "pid": pid, "severity": sev, "path": exe, "reasons": "; ".join(reasons), "remoteEndpoints": eps[:4]})
+        r_str = "; ".join(reasons)
+        skey = (comm, exe, r_str)
+        existing = susp_proc_map.get(skey)
+        if existing is None:
+            item = {"name": comm, "pid": pid, "pids": [pid], "count": 1, "severity": sev, "path": exe, "reasons": r_str, "remoteEndpoints": eps[:6]}
+            susp_proc_map[skey] = item
+            susp_procs.append(item)
+        else:
+            existing["count"] += 1
+            existing["pids"].append(pid)
+            if sev == "danger":
+                existing["severity"] = "danger"
+            merged = []
+            for e in existing["remoteEndpoints"] + eps:
+                if e not in merged:
+                    merged.append(e)
+            existing["remoteEndpoints"] = merged[:6]
 
 # Группировка внешних подключений
 conn_groups = {}
@@ -1366,7 +1438,11 @@ for bname, broot in (
             ep = os.path.join(ext_root, ext_id)
             if not os.path.isdir(ep):
                 continue
-            vers = sorted([v for v in os.listdir(ep) if os.path.isdir(os.path.join(ep, v))], reverse=True)
+            vers = sorted(
+                [v for v in os.listdir(ep) if os.path.isdir(os.path.join(ep, v))],
+                key=lambda s: tuple(int(x) for x in re.findall(r"\d+", s)) or (0,),
+                reverse=True,
+            )
             if not vers:
                 continue
             vdir = os.path.join(ep, vers[0])
@@ -1486,6 +1562,7 @@ browser_exts.sort(key=lambda x: (0 if x["severity"] == "danger" else 1, x["brows
 # === ВЫВОД ===
 print("")
 print("================ ГЛУБОКАЯ ПРОВЕРКА СИСТЕМЫ ================")
+print("  Уровни: [!] критично   [~] предупреждение   [i] информация (не обязательно угроза)")
 print("")
 print(f"[1. Подозрительные процессы ({len(susp_procs)})]")
 if not susp_procs:
@@ -1494,7 +1571,10 @@ else:
     for p in sorted(susp_procs, key=lambda x: 0 if x["severity"] == "danger" else 1)[:20]:
         tag = "[!]" if p["severity"] == "danger" else "[~]"
         ep = f" -> {', '.join(p['remoteEndpoints'])}" if p["remoteEndpoints"] else ""
-        print(f"  {tag} {p['name']:<18} PID:{p['pid']:<6} {p['reasons']}{ep}")
+        cnt = p.get("count", 1)
+        label = f"{p['name']} (x{cnt})" if cnt > 1 else p["name"]
+        pid_txt = f"{p['pid']} (+{cnt - 1})" if cnt > 1 else str(p["pid"])
+        print(f"  {tag} {label:<22} PID:{pid_txt:<10} {p['reasons']}{ep}")
         if p["path"]:
             print(f"      {p['path']}")
 
@@ -1504,6 +1584,7 @@ if remote_tools:
     for rt in remote_tools:
         ep = f" -> {', '.join(rt['remoteEndpoints'])}" if rt["remoteEndpoints"] else ""
         print(f"  [~] Удалённый доступ/туннель: {rt['name']} (PID {rt['pid']}){ep}")
+    print("      Пояснение: если ставил эту программу сам (AnyDesk/RustDesk/ssh и т. п.) — это норма.")
 else:
     print("  [ok] Активных программ удалённого доступа не найдено.")
 for c in conn_list[:15]:
@@ -1534,6 +1615,7 @@ else:
         tag = "[!]" if hf["severity"] == "danger" else "[~]"
         print(f"  {tag} {hf['name']:<28} {hf['reason']} ({hf['modified']})")
         print(f"      {hf['path']}")
+    print("      Пояснение: свежий файл сам по себе не вредонос — проверь папку и источник скачивания.")
 
 print("")
 print("[5. Подмена загрузчика / анти-анализ]")
@@ -1558,6 +1640,7 @@ else:
         perms_str = f" | права: {', '.join(be['riskyPerms'])}" if be["riskyPerms"] else ""
         print(f"  {tag} [{be['browser']}/{be['profile']}] {be['name']} ({be['version']})")
         print(f"      {be['reasons']}{perms_str}")
+    print("      Пояснение: VPN, блокировщикам рекламы и менеджерам паролей чувствительные права тоже бывают нужны.")
 
 report = {
     "schemaVersion": "1.1",
@@ -1579,6 +1662,61 @@ with open(out_file, "w", encoding="utf-8") as f:
     json.dump(report, f, ensure_ascii=False, indent=2)
 print("")
 print(f"[zond] Отчёт глубокой проверки сохранён: {out_file}")
+
+def hide_user_path(text):
+    import socket as _sock
+    if not text:
+        return ""
+    res = str(text)
+    if home:
+        res = res.replace(home, "<USER_HOME>")
+    user = os.environ.get("USER") or ""
+    if user:
+        res = res.replace(f"/{user}/", "/<USER>/")
+        if len(user) >= 3:
+            res = re.sub(r"\b" + re.escape(user) + r"\b", "<USER>", res)
+    try:
+        hn = _sock.gethostname()
+        if hn and len(hn) >= 3:
+            res = re.sub(r"\b" + re.escape(hn) + r"\b", "<HOST>", res)
+    except Exception:
+        pass
+    return res
+
+md_file = os.path.join(os.path.dirname(out_file), "zond-summary.md")
+md_lines = [
+    "# zond — сводка глубокой проверки (Linux)",
+    "",
+    f"- Дата: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+    f"- Подозрительные процессы (группы): {len(susp_procs)}",
+    f"- Удалённый доступ: {len(remote_tools)}",
+    f"- Автозагрузка / закрепление: {len(persist)}",
+    f"- Скрытые и свежие файлы: {len(hidden_files)}",
+    f"- Флаги защиты: {len(sec_flags)}",
+    f"- Расширения браузеров: проверено {ext_scanned}, флагов {len(browser_exts)}, принудительных политик {len(forced_ext_policies)}",
+    "",
+]
+if susp_procs:
+    md_lines.append("## Процессы")
+    for p in susp_procs[:10]:
+        cnt_str = f" (x{p['count']})" if p.get("count", 1) > 1 else ""
+        md_lines.append(f"- [{p['severity']}] `{p['name']}{cnt_str}` — {p['reasons']} (`{hide_user_path(p['path'])}`)")
+    md_lines.append("")
+if sec_flags:
+    md_lines.append("## Защита")
+    for sf in sec_flags:
+        md_lines.append(f"- [danger] {hide_user_path(sf)}")
+    md_lines.append("")
+if forced_ext_policies or browser_exts:
+    md_lines.append("## Расширения браузеров")
+    for fp in forced_ext_policies:
+        md_lines.append(f"- [danger] политика `{fp['browser']}` `{fp['kind']}`")
+    for be in browser_exts[:10]:
+        md_lines.append(f"- [{be['severity']}] `{be['browser']}` {be['name']} — {be['reasons']}")
+    md_lines.append("")
+with open(md_file, "w", encoding="utf-8") as f:
+    f.write("\n".join(md_lines) + "\n")
+print(f"[zond] Анонимизированная сводка для Issues: {md_file}")
 PYEOF
   if [ ! -f "${BACKUP_DIR}/baseline.json" ]; then
     echo "[zond] Снимок сети ещё не создан — сохраняю автоматически..."
@@ -1679,8 +1817,10 @@ zond_fix() {
     fi
   done
   local has_nft=0
-  if command -v nft >/dev/null 2>&1 && sudo -n nft list table inet zapret >/dev/null 2>&1; then
-    has_nft=1
+  if command -v nft >/dev/null 2>&1; then
+    if nft list table inet zapret >/dev/null 2>&1 || sudo -n nft list table inet zapret >/dev/null 2>&1; then
+      has_nft=1
+    fi
   fi
   if [ -n "${active_svc}" ] || [ "${has_nft}" -eq 1 ]; then
     found=$((found + 1))
@@ -1700,7 +1840,7 @@ zond_fix() {
   # 3. Подмены в /etc/hosts
   if [ -f /etc/hosts ]; then
     local bad_hosts
-    bad_hosts="$(grep -nEi '^[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]].*\b(kaspersky|drweb|eset|virustotal|sberbank|tbank|gosuslugi|github\.com)\b' /etc/hosts 2>/dev/null || true)"
+    bad_hosts="$(grep -nEi "^[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]].*\\b${ZOND_BAD_HOSTS_RE}\\b" /etc/hosts 2>/dev/null || true)"
     if [ -n "${bad_hosts}" ]; then
       found=$((found + 1))
       echo ""
@@ -1709,7 +1849,7 @@ zond_fix() {
       read -r -p "      Удалить эти строки из /etc/hosts? (y/N): " ans
       case "${ans}" in
         y|Y|д|Д)
-          sudo sed -i -E '/^[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]].*\b(kaspersky|drweb|eset|virustotal|sberbank|tbank|gosuslugi|github\.com)\b/Id' /etc/hosts
+          sudo sed -i -E "/^[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]].*\\b${ZOND_BAD_HOSTS_RE}\\b/Id" /etc/hosts
           sudo resolvectl flush-caches 2>/dev/null || sudo systemd-resolve --flush-caches 2>/dev/null || true
           fixed=$((fixed + 1))
           echo "      [ok] Строки удалены, кэш DNS сброшен."
@@ -1764,15 +1904,641 @@ zond_fix() {
   fi
 }
 
+zond_kernel_check() {
+  local out_dir out_file md_file
+  out_dir="$(zond_out_dir)"
+  out_file="${out_dir}/zond-kernel-report.json"
+  md_file="${out_dir}/zond-kernel-summary.md"
+  echo ""
+  echo "[zond] Проверка целостности ядра и модулей (user mode, без своего модуля)..."
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "  Совет: без sudo часть параметров Secure Boot / modinfo может быть недоступна."
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "  [!] python3 не найден — установи python3 для проверки ядра."
+    return 1
+  fi
+  Z_OUT="${out_file}" Z_MD="${md_file}" python3 - <<'PYEOF'
+import datetime, glob, json, os, re, subprocess
+
+out_file = os.environ["Z_OUT"]
+md_file = os.environ["Z_MD"]
+
+# 1. Secure Boot (EFI vars)
+sb_state = "unknown"
+sb_detail = "н/д (нет efivars или Legacy BIOS)"
+sb_files = glob.glob("/sys/firmware/efi/efivars/SecureBoot-*")
+if sb_files:
+    try:
+        raw = open(sb_files[0], "rb").read()
+        if len(raw) >= 5:
+            val = raw[-1]
+            sb_state = "enabled" if val == 1 else "disabled"
+            sb_detail = "включён (UEFI)" if val == 1 else "выключен (UEFI)"
+    except Exception:
+        sb_detail = "ошибка чтения efivars (нужен sudo)"
+
+# 2. Kernel lockdown
+lockdown_state = "unknown"
+lockdown_path = "/sys/kernel/security/lockdown"
+if os.path.isfile(lockdown_path):
+    try:
+        txt = open(lockdown_path, encoding="utf-8", errors="ignore").read().strip()
+        m = re.search(r"\[([^\]]+)\]", txt)
+        lockdown_state = m.group(1) if m else txt
+    except Exception:
+        pass
+
+# 3. Sysctl hardening
+def read_sysctl(path):
+    try:
+        return open(path, encoding="utf-8", errors="ignore").read().strip()
+    except Exception:
+        return None
+
+kptr = read_sysctl("/proc/sys/kernel/kptr_restrict")
+dmesg_r = read_sysctl("/proc/sys/kernel/dmesg_restrict")
+ubpf = read_sysctl("/proc/sys/kernel/unprivileged_bpf_disabled")
+
+# 4. Kernel taint
+TAINT_MAP = {
+    0: ("P", "проприетарный модуль (например, nvidia)"),
+    1: ("F", "принудительная загрузка модуля (force)"),
+    6: ("B", "bad page"),
+    12: ("O", "out-of-tree модуль (не из ядра)"),
+    13: ("E", "неподписанный модуль (unsigned)"),
+    15: ("K", "применён livepatch"),
+    17: ("T", "используется staging-драйвер"),
+}
+taint_val = None
+taint_flags = []
+try:
+    taint_val = int(open("/proc/sys/kernel/tainted", encoding="utf-8").read().strip())
+    for bit, (code, desc) in TAINT_MAP.items():
+        if taint_val & (1 << bit):
+            taint_flags.append({"code": code, "bit": bit, "description": desc})
+except Exception:
+    pass
+
+# 5. Загруженные модули (/proc/modules) и сверка с /sys/module
+proc_mods = {}
+if os.path.isfile("/proc/modules"):
+    try:
+        for line in open("/proc/modules", encoding="utf-8", errors="ignore"):
+            parts = line.split()
+            if parts:
+                proc_mods[parts[0]] = parts[1:]
+    except Exception:
+        pass
+
+sys_mods_live = set()
+module_findings = []
+if os.path.isdir("/sys/module"):
+    for mname in os.listdir("/sys/module"):
+        mdir = os.path.join("/sys/module", mname)
+        istate = read_sysctl(os.path.join(mdir, "initstate"))
+        if istate == "live":
+            sys_mods_live.add(mname)
+        mtaint = read_sysctl(os.path.join(mdir, "taint")) or ""
+        if any(c in mtaint for c in ("E", "F", "O", "P")):
+            reasons = []
+            sev = "info"
+            if "F" in mtaint:
+                reasons.append("принудительно загружен (F)")
+                sev = "danger"
+            if "E" in mtaint:
+                reasons.append("неподписанный модуль (E)")
+                if sev != "danger":
+                    sev = "warning"
+            if "O" in mtaint:
+                reasons.append("out-of-tree модуль (O)")
+                if sev != "danger":
+                    sev = "warning"
+            if "P" in mtaint:
+                reasons.append("проприетарный модуль (P)")
+            module_findings.append({"name": mname, "taint": mtaint, "severity": sev, "reasons": "; ".join(reasons)})
+
+mismatches = []
+if proc_mods and sys_mods_live:
+    only_proc = sorted(set(proc_mods.keys()) - sys_mods_live)
+    only_sys = sorted(sys_mods_live - set(proc_mods.keys()))
+    for name in only_proc[:10]:
+        mismatches.append({"source": "proc-only", "name": name, "severity": "warning", "detail": "Есть в /proc/modules, но отсутствует среди live в /sys/module"})
+    for name in only_sys[:10]:
+        mismatches.append({"source": "sys-only", "name": name, "severity": "warning", "detail": "Есть live в /sys/module, но отсутствует в /proc/modules"})
+
+# 5b. Сверка с lsmod (если есть)
+lsmod_mismatches = []
+if proc_mods:
+    try:
+        r = subprocess.run(["lsmod"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            ls_mods = {ln.split()[0] for ln in r.stdout.splitlines()[1:] if ln.strip()}
+            for name in sorted(ls_mods - set(proc_mods.keys()))[:10]:
+                lsmod_mismatches.append({"source": "lsmod-only", "name": name, "severity": "warning", "detail": "Есть в lsmod, но отсутствует в /proc/modules"})
+            for name in sorted(set(proc_mods.keys()) - ls_mods)[:10]:
+                lsmod_mismatches.append({"source": "proc-only", "name": name, "severity": "warning", "detail": "Есть в /proc/modules, но отсутствует в lsmod"})
+    except Exception:
+        pass
+
+# 5c. Кросс-проверка PID (поиск скрытых процессов: /proc vs ps)
+hidden_pid_mismatches = []
+ps_status = "unavailable"
+if os.path.isdir("/proc"):
+    import time
+    def get_proc_pids():
+        return {e for e in os.listdir("/proc") if e.isdigit()}
+    def get_ps_pids():
+        r = subprocess.run(["ps", "-eo", "pid="], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        return {ln.strip() for ln in r.stdout.splitlines() if ln.strip().isdigit()}
+    try:
+        p1 = get_proc_pids()
+        s1 = get_ps_pids()
+        if s1 is not None:
+            ps_status = "ok"
+            diff_proc = (p1 - s1)
+            diff_ps = (s1 - p1)
+            if diff_proc or diff_ps:
+                time.sleep(0.05)
+                p2 = get_proc_pids()
+                s2 = get_ps_pids()
+                if s2 is not None:
+                    for pid in sorted(diff_proc & (p2 - s2), key=lambda x: int(x))[:10]:
+                        hidden_pid_mismatches.append({"source": "proc-only", "pid": int(pid), "severity": "warning", "detail": "PID есть в /proc, но не виден в ps"})
+                    for pid in sorted(diff_ps & (s2 - p2), key=lambda x: int(x))[:10]:
+                        hidden_pid_mismatches.append({"source": "ps-only", "pid": int(pid), "severity": "warning", "detail": "PID виден в ps, но отсутствует в /proc"})
+    except Exception:
+        pass
+
+# 5d. Логи ядра (journalctl -k / dmesg)
+klog_status = "unavailable"
+klog_flags = []
+klog_lines = []
+try:
+    r = subprocess.run(["journalctl", "-k", "--since", "7 days ago", "-n", "300", "--no-pager"], capture_output=True, text=True, timeout=6)
+    if r.returncode == 0 and r.stdout.strip():
+        klog_status = "journalctl"
+        klog_lines = r.stdout.splitlines()
+except Exception:
+    pass
+if not klog_lines:
+    try:
+        r = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            klog_status = "dmesg"
+            klog_lines = r.stdout.splitlines()[-300:]
+    except Exception:
+        pass
+KLOG_PAT = re.compile(r"(module verification failed|loading of unsigned module|kernel tainted|lockdown:.*denied|taints kernel|rootkit|sys_call_table|kallsyms_lookup_name)", re.I)
+seen_klog = set()
+for ln in reversed(klog_lines):
+    s = ln.strip()
+    if s and KLOG_PAT.search(s):
+        norm = s[-180:]
+        if norm in seen_klog:
+            continue
+        seen_klog.add(norm)
+        sev = "warning" if re.search(r"(verification failed|unsigned module|lockdown:.*denied|rootkit|sys_call_table)", s, re.I) else "info"
+        klog_flags.append({"severity": sev, "line": norm})
+        if len(klog_flags) >= 15:
+            break
+
+# 6. Подозрительные install-команды в /etc/modprobe.d
+modprobe_flags = []
+for cfg in glob.glob("/etc/modprobe.d/*.conf"):
+    try:
+        for ln_no, line in enumerate(open(cfg, encoding="utf-8", errors="ignore"), 1):
+            s = line.strip()
+            if s.startswith("install ") and re.search(r"(/tmp/|/dev/shm/|curl|wget|base64|\|\s*(ba|z)?sh)", s, re.I):
+                modprobe_flags.append({"file": cfg, "line": ln_no, "severity": "danger", "detail": s[:160]})
+    except Exception:
+        pass
+
+integrity_flags = []
+if sb_state == "disabled":
+    integrity_flags.append({"area": "SecureBoot", "severity": "warning", "detail": "Secure Boot выключен в UEFI"})
+if lockdown_state == "none":
+    integrity_flags.append({"area": "Lockdown", "severity": "info", "detail": "kernel lockdown в режиме none"})
+if any(f["code"] == "F" for f in taint_flags):
+    integrity_flags.append({"area": "Taint", "severity": "danger", "detail": "Загружен модуль с флагом force (F)"})
+
+all_mismatches = mismatches + lsmod_mismatches
+klog_warn = any(k["severity"] == "warning" for k in klog_flags)
+has_danger = any(m["severity"] == "danger" for m in module_findings) or bool(modprobe_flags) or any(f["severity"] == "danger" for f in integrity_flags)
+has_warn = bool(all_mismatches) or bool(hidden_pid_mismatches) or klog_warn or any(m["severity"] == "warning" for m in module_findings) or any(f["severity"] == "warning" for f in integrity_flags)
+overall = "Есть критичные находки" if has_danger else ("Есть предупреждения" if has_warn else "Явных находок в user mode нет")
+
+print("")
+print("================ ЦЕЛОСТНОСТЬ ЯДРА И МОДУЛИ ================")
+print("  Уровни: [!] критично   [~] предупреждение   [i] информация (user mode)")
+print("")
+print("[1. Состояние защиты ядра]")
+print(f"  Secure Boot:               {sb_state} ({sb_detail})")
+print(f"  Kernel lockdown:           {lockdown_state}")
+taint_suffix = f" ({', '.join(f['code'] for f in taint_flags)})" if taint_flags else (" (clean)" if taint_val == 0 else "")
+print(f"  kernel.tainted:            {taint_val if taint_val is not None else 'н/д'}{taint_suffix}")
+print(f"  kptr_restrict / dmesg_r:   {kptr if kptr is not None else 'н/д'} / {dmesg_r if dmesg_r is not None else 'н/д'}")
+print(f"  unprivileged_bpf_disabled: {ubpf if ubpf is not None else 'н/д'}")
+
+print("")
+print(f"[2. Загруженные модули (всего: {len(proc_mods)}, с флагами taint: {len(module_findings)})]")
+if not module_findings:
+    print("  [ok] Неподписанных/out-of-tree/принудительных модулей не найдено.")
+else:
+    module_findings.sort(key=lambda x: {"danger": 0, "warning": 1}.get(x["severity"], 2))
+    for mf in module_findings[:20]:
+        tag = "[!]" if mf["severity"] == "danger" else ("[i]" if mf["severity"] == "info" else "[~]")
+        print(f"  {tag} {mf['name']:<22} [{mf['taint']}] {mf['reasons']}")
+    print("      Пояснение: флаги P/O/E часто бывают у обычных драйверов NVIDIA, VirtualBox или WireGuard/DKMS.")
+
+print("")
+print(f"[3. Сверка /proc/modules vs /sys/module vs lsmod (расхождений: {len(all_mismatches)})]")
+if not all_mismatches:
+    print("  [ok] Расхождений между источниками модулей не найдено.")
+else:
+    for mm in all_mismatches:
+        print(f"  [~] [{mm['source']}] {mm['name']} - {mm['detail']}")
+
+print("")
+print(f"[4. Сверка PID /proc vs ps (расхождений: {len(hidden_pid_mismatches)})]")
+if ps_status != "ok":
+    print("  [i] Утилита ps недоступна — сверка PID пропущена.")
+elif not hidden_pid_mismatches:
+    print("  [ok] Скрытых PID между /proc и ps не найдено.")
+else:
+    for hp in hidden_pid_mismatches:
+        print(f"  [~] [{hp['source']}] PID {hp['pid']} - {hp['detail']}")
+
+print("")
+print(f"[5. Логи ядра ({klog_status}, совпадений: {len(klog_flags)})]")
+if klog_status == "unavailable":
+    print("  [i] Логи ядра (journalctl -k / dmesg) недоступны (возможно, нужен sudo).")
+elif not klog_flags:
+    print("  [ok] Ошибок подписи модулей или блокировок lockdown в логах не найдено.")
+else:
+    for kf in klog_flags[:10]:
+        tag = "[~]" if kf["severity"] == "warning" else "[i]"
+        print(f"  {tag} {kf['line']}")
+
+if modprobe_flags:
+    print("")
+    print(f"[6. Подозрительные правила modprobe.d ({len(modprobe_flags)})]")
+    for mp in modprobe_flags:
+        print(f"  [!] {mp['file']}:{mp['line']} -> {mp['detail']}")
+
+print("")
+print(f"  Итог: {overall}")
+print("  Важно: отсутствие находок в user mode НЕ доказывает отсутствие LKM-руткита.")
+
+report = {
+    "schemaVersion": "1.1",
+    "type": "kernel-integrity",
+    "platform": "linux",
+    "createdAt": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(),
+    "overall": overall,
+    "secureBoot": sb_state,
+    "lockdown": lockdown_state,
+    "tainted": taint_val,
+    "taintFlags": taint_flags,
+    "sysctl": {"kptr_restrict": kptr, "dmesg_restrict": dmesg_r, "unprivileged_bpf_disabled": ubpf},
+    "integrityFlags": integrity_flags,
+    "runningModulesCount": len(proc_mods),
+    "moduleFindings": module_findings,
+    "procSysMismatches": mismatches,
+    "lsmodMismatches": lsmod_mismatches,
+    "hiddenPidMismatches": hidden_pid_mismatches,
+    "kernelLogStatus": klog_status,
+    "kernelLogFlags": klog_flags,
+    "modprobeFlags": modprobe_flags,
+    "disclaimer": "User-mode check cannot prove absence of a kernel rootkit.",
+}
+with open(out_file, "w", encoding="utf-8") as f:
+    json.dump(report, f, ensure_ascii=False, indent=2)
+
+kmd = [
+    "# zond — целостность ядра (Linux)",
+    "",
+    f"- Дата: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+    f"- Итог: {overall}",
+    f"- Secure Boot: {sb_state}",
+    f"- Kernel lockdown: {lockdown_state}",
+    f"- kernel.tainted: {taint_val if taint_val is not None else 'н/д'}",
+    f"- Загруженных модулей: {len(proc_mods)} (с флагами: {len(module_findings)})",
+    f"- Расхождений модулей (/proc vs /sys vs lsmod): {len(all_mismatches)}",
+    f"- Расхождений PID (/proc vs ps): {len(hidden_pid_mismatches)}",
+    f"- Совпадений в логах ядра ({klog_status}): {len(klog_flags)}",
+    "",
+]
+if module_findings:
+    kmd.append("## Модули с замечаниями")
+    for mf in module_findings[:15]:
+        kmd.append(f"- [{mf['severity']}] `{mf['name']}` [{mf['taint']}] — {mf['reasons']}")
+    kmd.append("")
+if hidden_pid_mismatches:
+    kmd.append("## Расхождения PID")
+    for hp in hidden_pid_mismatches:
+        kmd.append(f"- [{hp['severity']}] [{hp['source']}] PID {hp['pid']} — {hp['detail']}")
+    kmd.append("")
+if klog_flags:
+    import socket as _ksock
+    _khome = os.environ.get("HOME", "")
+    _kuser = os.environ.get("USER", "")
+    try:
+        _khost = _ksock.gethostname()
+    except Exception:
+        _khost = ""
+    def _k_hide(txt):
+        s = str(txt)
+        if _khome:
+            s = s.replace(_khome, "<USER_HOME>")
+        if _kuser:
+            s = s.replace(f"/{_kuser}/", "/<USER>/")
+            if len(_kuser) >= 3:
+                s = re.sub(r"\b" + re.escape(_kuser) + r"\b", "<USER>", s)
+        if _khost and len(_khost) >= 3:
+            s = re.sub(r"\b" + re.escape(_khost) + r"\b", "<HOST>", s)
+        return s
+    kmd.append("## Логи ядра")
+    for kf in klog_flags[:10]:
+        kmd.append(f"- [{kf['severity']}] {_k_hide(kf['line'])}")
+    kmd.append("")
+kmd.append("> Отсутствие находок в user mode не доказывает отсутствие LKM-руткита.")
+with open(md_file, "w", encoding="utf-8") as f:
+    f.write("\n".join(kmd) + "\n")
+
+print("")
+print(f"[zond] Отчёт целостности ядра сохранён: {out_file}")
+print(f"[zond] Короткая сводка для Issues: {md_file}")
+PYEOF
+}
+
+zond_offline_scan() {
+  local target="${1:-}"
+  if [ -z "${target}" ]; then
+    read -r -p "Путь к примонтированному диску (например /mnt/target): " target
+  fi
+  if [ -z "${target}" ] || [ ! -d "${target}" ]; then
+    echo "[zond] Папка не найдена: ${target}"
+    return 1
+  fi
+  local real_t
+  real_t="$(realpath "${target}" 2>/dev/null || echo "${target}")"
+  if [ "${real_t}" = "/" ]; then
+    echo "[zond] Для офлайн-проверки укажи точку монтирования другого диска с Live USB, а не /."
+    return 1
+  fi
+  local out_dir out_file
+  out_dir="$(zond_out_dir)"
+  out_file="${out_dir}/zond-offline-report.json"
+  Z_TARGET="${real_t}" Z_OUT="${out_file}" python3 - <<'PYEOF'
+import datetime, glob, json, os, re, time
+
+root = os.environ["Z_TARGET"]
+out_file = os.environ["Z_OUT"]
+cutoff = time.time() - 14 * 86400
+
+os_kind = "unknown"
+findings = []
+recent_drivers = []
+
+win_sys32 = os.path.join(root, "Windows", "System32")
+win_drv = os.path.join(win_sys32, "drivers")
+if os.path.isdir(win_sys32):
+    os_kind = "windows"
+    if os.path.isdir(win_drv):
+        for fn in os.listdir(win_drv):
+            if not fn.lower().endswith(".sys"):
+                continue
+            fp = os.path.join(win_drv, fn)
+            try:
+                st = os.stat(fp)
+                if st.st_mtime >= cutoff:
+                    recent_drivers.append({
+                        "file": fn,
+                        "modified": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                        "size": st.st_size,
+                    })
+            except Exception:
+                pass
+    hosts = os.path.join(win_drv, "etc", "hosts")
+    if os.path.isfile(hosts):
+        try:
+            custom = [ln.strip() for ln in open(hosts, encoding="utf-8", errors="ignore") if ln.strip() and not ln.strip().startswith("#") and "localhost" not in ln.lower()]
+            if custom:
+                findings.append({"area": "hosts", "severity": "info", "detail": f"Нестандартных записей в hosts: {len(custom)}"})
+        except Exception:
+            pass
+    if not os.path.isfile(os.path.join(win_sys32, "config", "SYSTEM")):
+        findings.append({"area": "registry", "severity": "warning", "detail": "Не найден файл реестра Windows/System32/config/SYSTEM"})
+elif os.path.isdir(os.path.join(root, "etc")):
+    os_kind = "linux"
+    ld_preload = os.path.join(root, "etc", "ld.so.preload")
+    if os.path.isfile(ld_preload):
+        try:
+            content = open(ld_preload, encoding="utf-8", errors="ignore").read().strip()
+            if content:
+                findings.append({"area": "ld.so.preload", "severity": "warning", "detail": content[:200]})
+        except Exception:
+            pass
+    for cfg in glob.glob(os.path.join(root, "etc", "modprobe.d", "*.conf")):
+        try:
+            for ln_no, line in enumerate(open(cfg, encoding="utf-8", errors="ignore"), 1):
+                s = line.strip()
+                if s.startswith("install ") and re.search(r"(/tmp/|/dev/shm/|curl|wget|base64|\|\s*(ba|z)?sh)", s, re.I):
+                    findings.append({"area": "modprobe.d", "severity": "danger", "detail": f"{os.path.basename(cfg)}:{ln_no} -> {s[:160]}"})
+        except Exception:
+            pass
+    for mbase in (os.path.join(root, "lib", "modules"), os.path.join(root, "usr", "lib", "modules")):
+        if not os.path.isdir(mbase):
+            continue
+        for dp, _, fns in os.walk(mbase):
+            for fn in fns:
+                if not re.search(r"\.ko(\.(xz|gz|zst))?$", fn):
+                    continue
+                fp = os.path.join(dp, fn)
+                try:
+                    st = os.stat(fp)
+                    if st.st_mtime >= cutoff:
+                        recent_drivers.append({
+                            "file": os.path.relpath(fp, root),
+                            "modified": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                            "size": st.st_size,
+                        })
+                except Exception:
+                    pass
+    hosts = os.path.join(root, "etc", "hosts")
+    if os.path.isfile(hosts):
+        try:
+            custom = [ln.strip() for ln in open(hosts, encoding="utf-8", errors="ignore") if ln.strip() and not ln.strip().startswith("#") and "localhost" not in ln.lower() and not ln.strip().startswith(("::", "ff02::", "127.0.1.1"))]
+            if custom:
+                findings.append({"area": "hosts", "severity": "info", "detail": f"Нестандартных записей в hosts: {len(custom)}"})
+        except Exception:
+            pass
+
+recent_drivers.sort(key=lambda x: x["modified"], reverse=True)
+recent_drivers = recent_drivers[:30]
+
+print("")
+print("================ ОФЛАЙН-ПРОВЕРКА ДИСКА (READ-ONLY) ================")
+print(f"  Путь: {root}")
+print(f"  Обнаруженная ОС: {os_kind}")
+print(f"  Находок: {len(findings)}   Свежих драйверов/модулей (14 дней): {len(recent_drivers)}")
+for f in findings:
+    tag = "[!]" if f["severity"] == "danger" else ("[i]" if f["severity"] == "info" else "[~]")
+    print(f"  {tag} [{f['area']}] {f['detail']}")
+for rd in recent_drivers[:10]:
+    print(f"  [i] {rd['modified']}  {rd['file']}")
+
+report = {
+    "schemaVersion": "1.0",
+    "type": "offline-scan",
+    "target": root,
+    "detectedOs": os_kind,
+    "createdAt": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(),
+    "findings": findings,
+    "recentDrivers": recent_drivers,
+}
+with open(out_file, "w", encoding="utf-8") as f:
+    json.dump(report, f, ensure_ascii=False, indent=2)
+print("")
+print(f"[zond] Офлайн-отчёт сохранён: {out_file}")
+PYEOF
+}
+
+zond_check_deps() {
+  local verbose="${1:-0}"
+  if [ "${verbose}" != "1" ] && [ "${ZOND_DEPS_CHECKED:-0}" = "1" ]; then
+    return 0
+  fi
+  ZOND_DEPS_CHECKED=1
+
+  local pm=""
+  if command -v apt-get >/dev/null 2>&1; then pm="apt"
+  elif command -v dnf >/dev/null 2>&1; then pm="dnf"
+  elif command -v pacman >/dev/null 2>&1; then pm="pacman"
+  elif command -v zypper >/dev/null 2>&1; then pm="zypper"
+  elif command -v apk >/dev/null 2>&1; then pm="apk"
+  elif command -v brew >/dev/null 2>&1; then pm="brew"
+  elif command -v winget.exe >/dev/null 2>&1; then pm="winget"
+  fi
+
+  local -a missing_cmds=()
+  local -a missing_pkgs=()
+  local cmd pkg
+  for cmd in python3 curl openssl ip ss ps; do
+    if command -v "${cmd}" >/dev/null 2>&1; then
+      if [ "${cmd}" = "python3" ] && ! python3 --version >/dev/null 2>&1; then
+        : # broken stub (e.g. Microsoft Store alias)
+      else
+        continue
+      fi
+    fi
+    case "${cmd}:${pm}" in
+      ip:brew|ss:brew|ps:brew) continue ;;
+      python3:pacman) pkg="python" ;;
+      python3:winget) pkg="Python.Python.3.12" ;;
+      python3:*) pkg="python3" ;;
+      ip:*|ss:*) pkg="iproute2" ;;
+      ps:pacman|ps:dnf|ps:zypper) pkg="procps-ng" ;;
+      ps:*) pkg="procps" ;;
+      *) pkg="${cmd}" ;;
+    esac
+    missing_cmds+=("${cmd}")
+    local seen=0 existing
+    for existing in "${missing_pkgs[@]:-}"; do
+      if [ "${existing}" = "${pkg}" ]; then
+        seen=1
+        break
+      fi
+    done
+    [ "${seen}" -eq 0 ] && missing_pkgs+=("${pkg}")
+  done
+
+  if [ "${#missing_cmds[@]}" -eq 0 ]; then
+    [ "${verbose}" = "1" ] && echo "[ok] Все нужные компоненты установлены (python3, curl, openssl, ip, ss, ps)."
+    return 0
+  fi
+
+  local pkgs_str="${missing_pkgs[*]}"
+  local list_str
+  list_str="$(printf '%s, ' "${missing_pkgs[@]}")"
+  list_str="${list_str%, }"
+
+  echo ""
+  echo "[zond] Не найдены компоненты: ${list_str}"
+  if [ -z "${pm}" ]; then
+    echo "  Установи вручную пакеты: ${pkgs_str}"
+    return 0
+  fi
+  if [ "${ZOND_NONINTERACTIVE:-0}" = "1" ]; then
+    echo "  Подсказка: можно установить командой для ${pm} (${list_str})."
+    return 0
+  fi
+  local can_prompt=0
+  if [ -t 0 ]; then
+    can_prompt=1
+  elif [ -r /dev/tty ]; then
+    can_prompt=2
+  fi
+  if [ "${can_prompt}" -eq 0 ]; then
+    echo "  Подсказка: можно установить командой для ${pm} (${list_str})."
+    return 0
+  fi
+
+  local ans=""
+  if [ "${can_prompt}" -eq 1 ]; then
+    read -r -p "Установить недостающие компоненты (${list_str})? (y/N): " ans
+  else
+    read -r -p "Установить недостающие компоненты (${list_str})? (y/N): " ans < /dev/tty
+  fi
+  case "${ans}" in
+    y|Y|д|Д)
+      local sudo_cmd=""
+      if [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ] && [ "${pm}" != "brew" ] && [ "${pm}" != "winget" ] && command -v sudo >/dev/null 2>&1; then
+        sudo_cmd="sudo"
+      fi
+      case "${pm}" in
+        apt) ${sudo_cmd} apt-get update && ${sudo_cmd} apt-get install -y "${missing_pkgs[@]}" ;;
+        dnf) ${sudo_cmd} dnf install -y "${missing_pkgs[@]}" ;;
+        pacman) ${sudo_cmd} pacman -S --needed --noconfirm "${missing_pkgs[@]}" ;;
+        zypper) ${sudo_cmd} zypper install -y "${missing_pkgs[@]}" ;;
+        apk) ${sudo_cmd} apk add "${missing_pkgs[@]}" ;;
+        brew) brew install "${missing_pkgs[@]}" ;;
+        winget)
+          local wp
+          for wp in "${missing_pkgs[@]}"; do
+            if [ "${wp}" = "Python.Python.3.12" ]; then
+              winget.exe install -e --id "${wp}" --accept-source-agreements --accept-package-agreements
+            else
+              echo "  [i] ${wp}: на Windows ставится отдельно или через Linux/WSL."
+            fi
+          done
+          ;;
+      esac
+      ;;
+    *)
+      echo "[zond] Пропущено — часть проверок будет ограничена."
+      ;;
+  esac
+}
+
 case "${1:-}" in
-  --probe) zond_probe; exit 0 ;;
+  --probe) zond_check_deps 0; zond_probe; exit 0 ;;
+  --full) zond_check_deps 0; zond_probe; zond_deep_scan; exit $? ;;
   --save-baseline) zond_baseline; exit 0 ;;
-  --scan) zond_scan "${2:-}"; exit $? ;;
+  --scan) zond_check_deps 0; zond_scan "${2:-}"; exit $? ;;
   --rollback) zond_rollback; exit 0 ;;
-  --deep) zond_deep_scan; exit $? ;;
+  --deep) zond_check_deps 0; zond_deep_scan; exit $? ;;
+  --kernel) zond_check_deps 0; zond_kernel_check; exit $? ;;
+  --offline-scan) zond_offline_scan "${2:-}"; exit $? ;;
+  --check-deps) zond_check_deps 1; exit $? ;;
   --long-stream) zond_long_stream "${2:-180}"; exit $? ;;
   --fix) zond_fix; exit 0 ;;
 esac
+
+zond_check_deps 0
 
 while true; do
   m_base="нет"
@@ -1789,29 +2555,33 @@ while true; do
   echo "  Снимок: [${m_base}]   Прокси: [${m_proxy}]"
   echo "============================================================"
   echo ""
-  echo ":: СЕТЬ И ДИАГНОСТИКА"
-  echo "  [1] Диагностика сети"
+  echo ":: ДИАГНОСТИКА"
+  echo "  [1] Полная проверка сети и системы    [+ 3 мин тест]"
   echo "  [2] Сохранить снимок сети             [${m_base}]"
   echo ""
   echo ":: БЕЗОПАСНОСТЬ"
   echo "  [3] Проверить папку, файл или .zip"
-  echo "  [4] Глубокая проверка системы         [+ 3 мин тест]"
+  echo "  [4] Целостность ядра и модули"
   echo ""
   echo ":: ВОССТАНОВЛЕНИЕ"
   echo "  [5] Исправить ошибки и откатить сеть"
   echo ""
+  echo ":: ОФЛАЙН"
+  echo "  [6] Проверить примонтированный диск   [Live USB]"
+  echo ""
   echo "  [0] Выход"
   echo "------------------------------------------------------------"
-  read -r -p "Выбери действие [0-5]: " choice
+  read -r -p "Выбери действие [0-6]: " choice
   case "${choice}" in
-    1) zond_probe ;;
+    1) zond_probe; zond_deep_scan || true ;;
     2) zond_baseline ;;
     3)
       read -r -p "Путь до папки, файла или .zip: " scan_path
       zond_scan "${scan_path}" || true
       ;;
-    4) zond_deep_scan || true ;;
+    4) zond_kernel_check || true ;;
     5) zond_fix || true ;;
+    6) zond_offline_scan || true ;;
     0|q|Q) exit 0 ;;
     *) echo "Неверный выбор." ;;
   esac

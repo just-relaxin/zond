@@ -1,10 +1,10 @@
 ﻿# zond v1.3 — Windows
 # Диагностика зомби-подключений и сети прямо в cmd/PowerShell, снимок, проверка папок и откат.
-# Отчёт сохраняется в Загрузки\zond\zond-report.json.
-# Флаги: -Mode probe | baseline | scan | rollback | deep | longstream | fix [-TargetPath "C:\path"] [-DurationSec 180]
+# Отчёт сохраняется в Загрузки\zond\zond-report.json (+ zond-deep-report.json, zond-kernel-report.json, zond-summary.md).
+# Флаги: -Mode probe | full | baseline | scan | rollback | deep | kernel | offline-scan | longstream | fix [-TargetPath "C:\path"] [-DurationSec 180]
 
 param(
-  [ValidateSet("menu", "probe", "baseline", "scan", "rollback", "deep", "longstream", "fix")]
+  [ValidateSet("menu", "probe", "full", "baseline", "scan", "rollback", "deep", "kernel", "longstream", "fix", "offline-scan")]
   [string]$Mode = "menu",
   [string]$TargetPath = "",
   [int]$DurationSec = 180,
@@ -101,6 +101,20 @@ function Get-ZondOutputDir {
   $OutDir = Join-Path $Downloads "zond"
   New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
   return $OutDir
+}
+
+function Hide-ZondUserPath([string]$Text) {
+  if (-not $Text) { return "" }
+  $Res = $Text
+  if ($env:USERPROFILE) { $Res = [Regex]::Replace($Res, [Regex]::Escape($env:USERPROFILE), '<USER_HOME>', 'IgnoreCase') }
+  if ($env:USERNAME) {
+    $Res = [Regex]::Replace($Res, ('\\' + [Regex]::Escape($env:USERNAME) + '\\'), '\<USER>\', 'IgnoreCase')
+    $Res = [Regex]::Replace($Res, ('\\' + [Regex]::Escape($env:USERNAME) + '$'), '\<USER>', 'IgnoreCase')
+  }
+  if ($env:COMPUTERNAME -and $env:COMPUTERNAME.Length -ge 3) {
+    $Res = [Regex]::Replace($Res, ('\b' + [Regex]::Escape($env:COMPUTERNAME) + '\b'), '<HOST>', 'IgnoreCase')
+  }
+  return $Res
 }
 
 # Анимация бегающих точек для шагов [1/5]..[5/5] с итогом ✓ или !
@@ -203,12 +217,11 @@ function Invoke-ZondBaseline {
   try { Get-ChildItem "Cert:\LocalMachine\AuthRoot" -ErrorAction SilentlyContinue | ForEach-Object { $AuthRootTps[$_.Thumbprint] = $true } } catch {}
   $RootCertList = @()
   $FlagRe = "(?i)zapret|censor|mitmproxy|fiddler|charles|burp|proxyman|clash|xray|v2ray|stealer|goodbyedpi|russian trusted (root|sub)|mincifry|mincomsvyaz|минкомсвязь|минцифр|нуц|roskazna|казначейство"
-  $BaseTrustedCaRe = "(?i)microsoft|digicert|globalsign|sectigo|comodo|verisign|entrust|baltimore|amazon|google|isrg|let's encrypt|godaddy|go daddy|thawte|symantec|geotrust|starfield|usertrust|addtrust|cybertrust|identrust|quovadis|actalis|buypass|ssl\.com|certainly|gts root|securetrust|certum|unizeto|trustwave|swisssign|d-trust|telesec|telekom|harica|affirmtrust|telia|oiste|wisekey|emsign|secom|netlock|twca|cfca|gdca|microsec|e-tugra|camerfirma|izenpe|aaa certificate|dst root|startcom|xramp|disig"
   foreach ($Sp in @("Cert:\LocalMachine\Root", "Cert:\CurrentUser\Root")) {
     try {
       Get-ChildItem $Sp -ErrorAction SilentlyContinue | ForEach-Object {
         $Si = "$($_.Subject) $($_.Issuer)"
-        if ($Si -match $FlagRe -or ($Sp -eq "Cert:\CurrentUser\Root" -and -not $AuthRootTps.ContainsKey($_.Thumbprint) -and $Si -notmatch $BaseTrustedCaRe)) {
+        if ($Si -match $FlagRe -or ($Sp -eq "Cert:\CurrentUser\Root" -and $AuthRootTps.Count -gt 0 -and -not $AuthRootTps.ContainsKey($_.Thumbprint))) {
           $RootCertList += "$($_.Subject)"
         }
       }
@@ -840,8 +853,10 @@ function Invoke-ZondProbe {
   } catch {}
   $BrowserDohText = if ($BrowserDohList.Count -gt 0) { $BrowserDohList -join ", " } else { "по умолчанию" }
 
-  # IPv6 маршрут (утечка при активном VPN)
-  $Ipv6Default = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "::/0" -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -and $_.NextHop -ne "::" })
+  # IPv6 маршрут (утечка при активном VPN — игнорируем маршруты, идущие через TUN/TAP/WireGuard)
+  $Ipv6Default = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix "::/0" -ErrorAction SilentlyContinue | Where-Object {
+    $_.NextHop -and $_.NextHop -ne "::" -and $_.InterfaceAlias -notmatch "(?i)(tun|tap|wg|wireguard|wintun|amnezia|tailscale|zerotier|sing|clash|mihomo|vpn|utun)"
+  })
   $Ipv6Active = ($Ipv6Default.Count -gt 0)
   if ($DnsSinkhole) {
     Stop-StepDots $Step1 $false "подмена DNS" "Red"
@@ -1189,7 +1204,7 @@ function Invoke-ZondProbe {
   Write-Host ""
   Write-Host "================ ИТОГ ================" -ForegroundColor White
   if ($HasLocalBreak) {
-    Write-Host "Найдены реальные хвосты, утечка UDP/WebRTC или признаки подмены - проверь строки [!] ниже (откат: пункт 4)." -ForegroundColor Red
+    Write-Host "Найдены реальные хвосты, утечка UDP/WebRTC или признаки подмены - проверь строки [!] ниже (откат: пункт 5)." -ForegroundColor Red
   } elseif ($StreamBroken) {
     Write-Host "Поток обрывается (см. таблицу ниже) - похоже на фильтрацию или сбой маршрута." -ForegroundColor Yellow
   } elseif ($VpnDetected) {
@@ -1396,7 +1411,7 @@ function Invoke-ZondProbe {
   Write-Host "  QUIC UDP 443: $QuicLabel" -ForegroundColor $(if ($QuicOk) { "Green" } else { "Yellow" })
   $DohReachLabel = if ($DohReachable) { "OK ($DohEndpoint)" } else { "НЕДОСТУПЕН (dns.google / cloudflare-dns.com)" }
   Write-Host "  DoH (HTTPS):  $DohReachLabel" -ForegroundColor $(if ($DohReachable) { "Green" } else { "Yellow" })
-  Write-Host "  Удержание 3 мин: входит в пункт 4 (или -Mode longstream)" -ForegroundColor DarkGray
+  Write-Host "  Удержание 3 мин: запустится следом в пункте 1 (или -Mode longstream)" -ForegroundColor DarkGray
 
   Write-Host ""
   Write-Host "[DNS и утечка мимо VPN]" -ForegroundColor White
@@ -1513,7 +1528,7 @@ function Invoke-ZondScan([string]$PathToScan) {
 
   $TempZipDir = $null
   $ScanRoot = $Clean
-  if (-not (Get-Item $Clean).PSIsContainer -and $Clean -match "(?i)\.zip$") {
+  if (-not (Get-Item -LiteralPath $Clean).PSIsContainer -and $Clean -match "(?i)\.zip$") {
     try {
       Add-Type -AssemblyName System.IO.Compression.FileSystem
       $TempZipDir = Join-Path ([System.IO.Path]::GetTempPath()) ("zond_scan_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -1521,7 +1536,10 @@ function Invoke-ZondScan([string]$PathToScan) {
       $Archive = [System.IO.Compression.ZipFile]::OpenRead($Clean)
       try {
         $EntryCount = 0
-        $FullTempRoot = [System.IO.Path]::GetFullPath($TempZipDir)
+        $TotalExtractedBytes = [int64]0
+        $MaxSingleBytes = [int64]67108864   # 64 MB per file
+        $MaxTotalBytes  = [int64]268435456  # 256 MB total
+        $FullTempRoot = [System.IO.Path]::GetFullPath($TempZipDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
         foreach ($Entry in $Archive.Entries) {
           if ([string]::IsNullOrEmpty($Entry.Name)) { continue }
           $EntryCount++
@@ -1534,9 +1552,30 @@ function Invoke-ZondScan([string]$PathToScan) {
             Write-Host "  [!] Обнаружена попытка Zip-Slip в пути архива: $($Entry.FullName)" -ForegroundColor Red
             continue
           }
+          if ($Entry.Length -gt $MaxSingleBytes -or ($TotalExtractedBytes + $Entry.Length) -gt $MaxTotalBytes) {
+            Write-Host "  [!] Файл пропущен (защита от Zip-бомбы, лимит 64 МБ/файл, 256 МБ всего): $($Entry.FullName)" -ForegroundColor Red
+            continue
+          }
           $DestDir = [System.IO.Path]::GetDirectoryName($DestPath)
-          if (-not (Test-Path $DestDir)) { [System.IO.Directory]::CreateDirectory($DestDir) | Out-Null }
-          [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, $DestPath, $true)
+          if (-not (Test-Path -LiteralPath $DestDir)) { [System.IO.Directory]::CreateDirectory($DestDir) | Out-Null }
+          $InStream = $Entry.Open()
+          $OutStream = $null
+          try {
+            $OutStream = [System.IO.File]::Open($DestPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
+            $Buf = New-Object byte[] 65536
+            $Written = [int64]0
+            while (($Read = $InStream.Read($Buf, 0, $Buf.Length)) -gt 0) {
+              $Written += $Read
+              if ($Written -gt $MaxSingleBytes -or ($TotalExtractedBytes + $Written) -gt $MaxTotalBytes) {
+                throw "Zip-бомба: превышен лимит распакованного размера"
+              }
+              $OutStream.Write($Buf, 0, $Read)
+            }
+            $TotalExtractedBytes += $Written
+          } finally {
+            if ($OutStream) { $OutStream.Dispose() }
+            if ($InStream) { $InStream.Dispose() }
+          }
         }
       } finally {
         $Archive.Dispose()
@@ -1549,19 +1588,19 @@ function Invoke-ZondScan([string]$PathToScan) {
   }
 
   try {
-  $Files = if ((Get-Item $ScanRoot).PSIsContainer) {
-    Get-ChildItem -Path $ScanRoot -Recurse -File
+  $Files = if ((Get-Item -LiteralPath $ScanRoot).PSIsContainer) {
+    Get-ChildItem -LiteralPath $ScanRoot -Recurse -File
   } else {
-    @(Get-Item $ScanRoot)
+    @(Get-Item -LiteralPath $ScanRoot)
   }
 
   Write-Host ""
   $Hits = 0
   foreach ($File in $Files) {
-    $Hash = (Get-FileHash -Algorithm SHA256 $File.FullName).Hash
+    $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $File.FullName).Hash
     $SigNote = ""
     if ($File.Extension -match "(?i)^\.(exe|dll|sys|msi)$") {
-      $Sig = Get-AuthenticodeSignature -FilePath $File.FullName -ErrorAction SilentlyContinue
+      $Sig = Get-AuthenticodeSignature -LiteralPath $File.FullName -ErrorAction SilentlyContinue
       if ($Sig) {
         $SigNote = "  [Подпись: $($Sig.Status)]"
       }
@@ -1580,7 +1619,7 @@ function Invoke-ZondScan([string]$PathToScan) {
     }
 
     if ($File.Extension -match "(?i)^\.(bat|cmd|ps1|txt|lua|sh|conf|cfg|json|hta|vbs|vbe|js|jse|wsf|reg|ini|py)$" -and $File.Length -lt 1048576) {
-      $Lines = @(Get-Content $File.FullName -ErrorAction SilentlyContinue)
+      $Lines = @(Get-Content -LiteralPath $File.FullName -ErrorAction SilentlyContinue)
       for ($i = 0; $i -lt $Lines.Count; $i++) {
         foreach ($P in $Patterns) {
           if ($Lines[$i] -match $P.Regex) {
@@ -1669,6 +1708,11 @@ function Invoke-ZondLongStream([int]$DurationSec = 180) {
 
 function Invoke-ZondRollback {
   Write-Host ""
+  $ConfirmRb = Read-Host "Сбросить прокси/PAC, остановить winws/goodbyedpi/WinDivert, очистить DNS и восстановить hosts? (y/N)"
+  if ($ConfirmRb -notmatch "^[yYдД]") {
+    Write-Host "[zond] Откат отменён." -ForegroundColor Gray
+    return
+  }
   Write-Host "[zond] Сброс прокси WinINET и PAC (AutoConfigURL)..." -ForegroundColor Yellow
   Set-ItemProperty -Path $ProxyKey -Name ProxyEnable -Value 0 -ErrorAction SilentlyContinue
   Remove-ItemProperty -Path $ProxyKey -Name AutoConfigURL -ErrorAction SilentlyContinue
@@ -1719,6 +1763,7 @@ function Invoke-ZondDeepScan {
   }
 
   $SuspProcs = @()
+  $SuspProcMap = @{}
   $UnsignedUserProcs = @()
   $RemoteToolsFound = @()
   $ExternalConns = @()
@@ -1832,14 +1877,31 @@ function Invoke-ZondDeepScan {
     }
 
     if ($reasons.Count -gt 0) {
-      $SuspProcs += [ordered]@{
-        name = $pname
-        pid = $pidVal
-        severity = $severity
-        signature = $sigStatus
-        path = $ppath
-        reasons = ($reasons -join "; ")
-        remoteEndpoints = @($eps | Select-Object -First 4)
+      $reasonsStr = ($reasons -join "; ")
+      $sKey = "$($pname.ToLower())|$($ppath.ToLower())|$reasonsStr"
+      $Existing = $SuspProcMap[$sKey]
+      if ($null -eq $Existing) {
+        $entry = [ordered]@{
+          name = $pname
+          pid = $pidVal
+          pids = @($pidVal)
+          count = 1
+          severity = $severity
+          signature = $sigStatus
+          path = $ppath
+          reasons = $reasonsStr
+          remoteEndpoints = @($eps | Select-Object -First 6)
+        }
+        $SuspProcMap[$sKey] = $entry
+        $SuspProcs += $entry
+      } else {
+        $Existing.count++
+        $Existing.pids = @($Existing.pids) + $pidVal
+        if ($severity -eq "danger") { $Existing.severity = "danger" }
+        if ($eps.Count -gt 0) {
+          $MergedEps = @($Existing.remoteEndpoints) + @($eps) | Select-Object -Unique | Select-Object -First 6
+          $Existing.remoteEndpoints = @($MergedEps)
+        }
       }
     } elseif ($ppath -and $sigStatus -eq "NotSigned" -and -not $inWinSys -and $ppath -notmatch "(?i)\\Program Files") {
       $uKey = "$pname|$ppath"
@@ -2090,7 +2152,7 @@ function Invoke-ZondDeepScan {
       if ($MpPref.ExclusionProcess) {
         $ExProcs = @($MpPref.ExclusionProcess | Where-Object { $_ })
         if ($ExProcs.Count -gt 0) {
-          $ProcTag = if (($ExProcs -join " ") -match "(?i)(powershell|pwsh|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32)") { " [ОПАСНО: LOLBin в исключениях!]" } else { "" }
+          $ProcTag = if (($ExProcs -join " ") -match "(?i)(powershell|pwsh|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)") { " [ОПАСНО: LOLBin в исключениях!]" } else { "" }
           $SecurityFlags += "Исключения Defender (процессы)${ProcTag}: " + (($ExProcs | Select-Object -First 5) -join ", ")
         }
       }
@@ -2385,6 +2447,7 @@ function Invoke-ZondDeepScan {
   # === ВЫВОД ===
   Write-Host ""
   Write-Host "================ ГЛУБОКАЯ ПРОВЕРКА СИСТЕМЫ ================" -ForegroundColor DarkYellow
+  Write-Host "  Уровни: [!] критично   [~] предупреждение   [i] информация (не обязательно угроза)" -ForegroundColor DarkGray
 
   Write-Host ""
   Write-Host "[1. Подозрительные процессы ($($SuspProcs.Count))]" -ForegroundColor White
@@ -2395,8 +2458,13 @@ function Invoke-ZondDeepScan {
       $Col = if ($P.severity -eq "danger") { "Red" } else { "Yellow" }
       $Tag = if ($P.severity -eq "danger") { "[!]" } else { "[~]" }
       $Ep = if ($P.remoteEndpoints.Count -gt 0) { " -> " + ($P.remoteEndpoints -join ", ") } else { "" }
-      Write-Host ("  {0} {1,-18} PID:{2,-6} [{3}] {4}{5}" -f $Tag, $P.name, $P.pid, $P.signature, $P.reasons, $Ep) -ForegroundColor $Col
+      $Label = if ($P.count -gt 1) { "$($P.name) (x$($P.count))" } else { $P.name }
+      $PidText = if ($P.count -gt 1) { "$($P.pid) (+$($P.count - 1))" } else { "$($P.pid)" }
+      Write-Host ("  {0} {1,-22} PID:{2,-10} [{3}] {4}{5}" -f $Tag, $Label, $PidText, $P.signature, $P.reasons, $Ep) -ForegroundColor $Col
       if ($P.path) { Write-Host ("      {0}" -f $P.path) -ForegroundColor DarkGray }
+      if ($P.signature -eq "HashMismatch") {
+        Write-Host "      Пояснение: подпись файла не совпадает — часто бывает после патчеров (например, SpotX/Spicetify). Проверь путь и адреса." -ForegroundColor DarkGray
+      }
     }
   }
   if ($UnsignedUserProcs.Count -gt 0) {
@@ -2414,6 +2482,7 @@ function Invoke-ZondDeepScan {
       $Ep = if ($Rt.remoteEndpoints.Count -gt 0) { " -> " + ($Rt.remoteEndpoints -join ", ") } else { "" }
       Write-Host ("  [!] Удалённый доступ/туннель: {0} (PID {1}){2}" -f $Rt.name, $Rt.pid, $Ep) -ForegroundColor Yellow
     }
+    Write-Host "      Пояснение: если ставил эту программу сам (AnyDesk/RustDesk/ssh и т. п.) — это норма." -ForegroundColor DarkGray
   } else {
     Write-Host "  [ok] Активных программ удалённого доступа (AnyDesk/RustDesk/TeamViewer/VNC/ssh) не найдено." -ForegroundColor Green
   }
@@ -2454,6 +2523,7 @@ function Invoke-ZondDeepScan {
       Write-Host ("  {0} {1,-28} {2} ({3}, {4} КБ)" -f $Tag, $Hf.name, $Hf.reason, $Hf.modified, $Hf.sizeKB) -ForegroundColor $Col
       Write-Host ("      {0}" -f $Hf.path) -ForegroundColor DarkGray
     }
+    Write-Host "      Пояснение: свежий файл сам по себе не вредонос — проверь папку и источник скачивания." -ForegroundColor DarkGray
   }
   if ($AdsFindings.Count -gt 0) {
     Write-Host "  [!] Нестандартные потоки ADS: $($AdsFindings -join ', ')" -ForegroundColor Yellow
@@ -2488,6 +2558,7 @@ function Invoke-ZondDeepScan {
       Write-Host ("  {0} [{1}/{2}] {3} ({4})" -f $Tag, $Be.browser, $Be.profile, $Be.name, $Be.version) -ForegroundColor $Col
       Write-Host ("      {0}{1}" -f $Be.reasons, $PermsStr) -ForegroundColor DarkGray
     }
+    Write-Host "      Пояснение: VPN, блокировщикам рекламы и менеджерам паролей чувствительные права тоже бывают нужны." -ForegroundColor DarkGray
   }
 
   $DeepReport = [ordered]@{
@@ -2513,6 +2584,43 @@ function Invoke-ZondDeepScan {
   Write-Host ""
   Write-Host "[zond] Отчёт глубокой проверки сохранён: $OutFile" -ForegroundColor Green
 
+  # Анонимизированная Markdown-сводка для GitHub Issues / чатов
+  $MdFile = Join-Path $OutDir "zond-summary.md"
+  $MdLines = @(
+    "# zond — сводка глубокой проверки (Windows)",
+    "",
+    "- Дата: $((Get-Date).ToString('yyyy-MM-dd HH:mm'))",
+    "- Права администратора: $IsAdmin",
+    "- Подозрительные процессы (группы): $($SuspProcs.Count)",
+    "- Удалённый доступ: $($RemoteToolsFound.Count)",
+    "- Автозагрузка / закрепление: $($PersistFlags.Count)",
+    "- Скрытые и свежие файлы: $($HiddenFiles.Count)",
+    "- Флаги защиты: $($SecurityFlags.Count)",
+    "- Расширения браузеров: проверено $ExtScannedTotal, флагов $($BrowserExts.Count), принудительных политик $($ForcedExtPolicies.Count)",
+    ""
+  )
+  if ($SuspProcs.Count -gt 0) {
+    $MdLines += "## Процессы"
+    foreach ($P in ($SuspProcs | Select-Object -First 10)) {
+      $CntStr = if ($P.count -gt 1) { " (x$($P.count))" } else { "" }
+      $MdLines += "- [$($P.severity)] ``$($P.name)$CntStr`` — $($P.reasons) (``$(Hide-ZondUserPath $P.path)``)"
+    }
+    $MdLines += ""
+  }
+  if ($SecurityFlags.Count -gt 0) {
+    $MdLines += "## Защита"
+    foreach ($Sf in $SecurityFlags) { $MdLines += "- [danger] $(Hide-ZondUserPath $Sf)" }
+    $MdLines += ""
+  }
+  if ($ForcedExtPolicies.Count -gt 0 -or $BrowserExts.Count -gt 0) {
+    $MdLines += "## Расширения браузеров"
+    foreach ($Fp in $ForcedExtPolicies) { $MdLines += "- [danger] политика ``$($Fp.browser)`` ``$($Fp.key)``" }
+    foreach ($Be in ($BrowserExts | Select-Object -First 10)) { $MdLines += "- [$($Be.severity)] ``$($Be.browser)`` $($Be.name) — $($Be.reasons)" }
+    $MdLines += ""
+  }
+  [System.IO.File]::WriteAllText($MdFile, ($MdLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+  Write-Host "[zond] Анонимизированная сводка для Issues: $MdFile" -ForegroundColor Green
+
   if (-not (Test-Path -LiteralPath (Join-Path $BackupDir "baseline.json"))) {
     Write-Host "[zond] Снимок сети ещё не создан — сохраняю автоматически..." -ForegroundColor DarkGray
     Invoke-ZondBaseline
@@ -2530,6 +2638,54 @@ function Invoke-ZondFix {
 
   $FoundCount = 0
   $FixedCount = 0
+  $RegBackupDir = Join-Path $BackupDir ("reg-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+  $BackedUpKeys = @{}
+  $script:HostsBackedUp = $false
+
+  function Backup-RegKeyOnce([string]$PsPath, [string]$Tag) {
+    $NativePath = $PsPath -replace '^HKLM:\\', 'HKLM\' -replace '^HKCU:\\', 'HKCU\'
+    if ($BackedUpKeys.ContainsKey($NativePath)) { return }
+    try {
+      if (-not (Test-Path -LiteralPath $PsPath)) { return }
+      if (-not (Test-Path -LiteralPath $RegBackupDir)) {
+        New-Item -ItemType Directory -Path $RegBackupDir -Force | Out-Null
+      }
+      $SafeTag = ($Tag -replace '[^a-zA-Z0-9_-]', '_')
+      $OutReg = Join-Path $RegBackupDir "$SafeTag.reg"
+      reg export "$NativePath" "$OutReg" /y | Out-Null
+      if (Test-Path -LiteralPath $OutReg) {
+        $BackedUpKeys[$NativePath] = $true
+        Write-Host "      [backup] Реестр сохранён: $OutReg" -ForegroundColor DarkGray
+      }
+    } catch {}
+  }
+
+  function Backup-HostsOnce([string]$PathToHosts) {
+    if ($script:HostsBackedUp) { return }
+    try {
+      if (Test-Path -LiteralPath $PathToHosts) {
+        if (-not (Test-Path -LiteralPath $BackupDir)) {
+          New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+        }
+        $OutH = Join-Path $BackupDir ("hosts-pre-fix-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+        Copy-Item -LiteralPath $PathToHosts -Destination $OutH -Force
+        $script:HostsBackedUp = $true
+        Write-Host "      [backup] Копия hosts сохранена: $OutH" -ForegroundColor DarkGray
+      }
+    } catch {}
+  }
+
+  if ($IsAdmin) {
+    $RpAns = Read-Host "  Создать точку восстановления Windows перед исправлениями? (y/N)"
+    if ($RpAns -match "^[yYдД]") {
+      try {
+        Checkpoint-Computer -Description "zond pre-fix backup" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop | Out-Null
+        Write-Host "  [ok] Точка восстановления создана." -ForegroundColor Green
+      } catch {
+        Write-Host "  [!] Не удалось создать точку восстановления: $($_.Exception.Message)" -ForegroundColor Yellow
+      }
+    }
+  }
 
   # 1. Политики отключения Windows Defender
   $DefBasePath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
@@ -2546,6 +2702,8 @@ function Invoke-ZondFix {
         Write-Host "      [!] Нужны права администратора." -ForegroundColor Yellow
       } else {
         try {
+          Backup-RegKeyOnce $DefBasePath "defender-policy"
+          Backup-RegKeyOnce $DefRtpPath "defender-rtp-policy"
           if ($DefBase -and $null -ne $DefBase.DisableAntiSpyware) { Remove-ItemProperty -Path $DefBasePath -Name "DisableAntiSpyware" -ErrorAction SilentlyContinue }
           foreach ($Prop in @("DisableRealtimeMonitoring", "DisableBehaviorMonitoring", "DisableOnAccessProtection", "DisableScanOnRealtimeEnable")) {
             if ($DefPol -and $null -ne $DefPol.$Prop) { Remove-ItemProperty -Path $DefRtpPath -Name $Prop -ErrorAction SilentlyContinue }
@@ -2617,6 +2775,8 @@ function Invoke-ZondFix {
     Write-Host "  [4] Обнаружены политики блокировки Диспетчера задач / Regedit / CMD." -ForegroundColor Red
     $Ans = Read-Host "      Снять эти ограничения? (y/N)"
     if ($Ans -match "^[yYдД]") {
+      Backup-RegKeyOnce $SysPolPath "system-policies"
+      Backup-RegKeyOnce $CmdPolPath "cmd-policy"
       if ($SysPol -and $null -ne $SysPol.DisableTaskMgr) { Remove-ItemProperty -Path $SysPolPath -Name "DisableTaskMgr" -ErrorAction SilentlyContinue }
       if ($SysPol -and $null -ne $SysPol.DisableRegistryTools) { Remove-ItemProperty -Path $SysPolPath -Name "DisableRegistryTools" -ErrorAction SilentlyContinue }
       if ($CmdPol -and $null -ne $CmdPol.DisableCMD) { Remove-ItemProperty -Path $CmdPolPath -Name "DisableCMD" -ErrorAction SilentlyContinue }
@@ -2637,6 +2797,7 @@ function Invoke-ZondFix {
     Write-Host ("  [5] Активен системный прокси/PAC: WinINET(Enable={0}, Server={1}, PAC={2}), WinHTTP={3}" -f $Inet.ProxyEnable, $Inet.ProxyServer, $Inet.AutoConfigURL, $HasWinHttp) -ForegroundColor Yellow
     $Ans = Read-Host "      Сбросить системный прокси, PAC и WinHTTP? (y/N)"
     if ($Ans -match "^[yYдД]") {
+      Backup-RegKeyOnce $InetKey "internet-settings"
       Set-ItemProperty -Path $InetKey -Name ProxyEnable -Value 0 -ErrorAction SilentlyContinue
       Remove-ItemProperty -Path $InetKey -Name ProxyServer -ErrorAction SilentlyContinue
       Remove-ItemProperty -Path $InetKey -Name AutoConfigURL -ErrorAction SilentlyContinue
@@ -2679,8 +2840,9 @@ function Invoke-ZondFix {
         if (-not $IsAdmin) {
           Write-Host "      [!] Нужны права администратора." -ForegroundColor Yellow
         } else {
+          Backup-HostsOnce $HostsPath
           $CleanHosts = @($AllHosts | Where-Object { $BadHosts -notcontains $_ })
-          Set-Content -LiteralPath $HostsPath -Value $CleanHosts -Encoding ASCII
+          [System.IO.File]::WriteAllLines($HostsPath, $CleanHosts, (New-Object System.Text.UTF8Encoding($false)))
           ipconfig /flushdns | Out-Null
           $FixedCount++
           Write-Host "      [ok] Вредоносные строки из hosts удалены, кэш DNS очищен." -ForegroundColor Green
@@ -2689,7 +2851,7 @@ function Invoke-ZondFix {
     }
   }
 
-  # 7. Сторонние Root CA (не из AuthRoot)
+  # 7. Сторонние Root CA (не из AuthRoot — без обхода по имени в Subject)
   $AuthRootTps = @{}
   try { Get-ChildItem "Cert:\LocalMachine\AuthRoot" -ErrorAction SilentlyContinue | ForEach-Object { $AuthRootTps[$_.Thumbprint] = $true } } catch {}
   $SusCerts = @()
@@ -2697,7 +2859,10 @@ function Invoke-ZondFix {
     try {
       Get-ChildItem $Store -ErrorAction SilentlyContinue | ForEach-Object {
         $Subj = [string]$_.Subject
-        if ($Subj -match "(?i)(zapret|censor|mitmproxy|fiddler|charles|burp|proxyman|clash|xray|v2ray|stealer|goodbyedpi|russian trusted (root|sub)|mincifry|mincomsvyaz|минкомсвязь|минцифр|нуц|roskazna|казначейство|adguard|kaspersky)" -or (-not $AuthRootTps.ContainsKey($_.Thumbprint) -and $Subj -notmatch "(?i)(Microsoft|Windows|DigiCert|GlobalSign|Sectigo|VeriSign|Entrust|Baltimore|GeoTrust|Thawte|COMODO|Go Daddy|Starfield|Amazon|Google|Apple|ISRG|Let's Encrypt|USERTrust|IdenTrust|QuoVadis|SwissSign|Buypass|Actalis|AffirmTrust|Certum|GTS|SSL\.com|AAA Certificate|Certainly|AddTrust|Cybertrust|SecureTrust|Unizeto|Trustwave|D-Trust|T-Systems|TeleSec|Telekom|HARICA|Telia|OISTE|WISeKey|emSign|SECOM|NetLock|TWCA|CFCA|GDCA|Microsec|e-Tugra|Camerfirma|Izenpe|DST Root|StartCom|XRamp|Disig)")) {
+        $InAuthRoot = ($_.Thumbprint -and $AuthRootTps.ContainsKey($_.Thumbprint))
+        $BadName = ($Subj -match "(?i)(zapret|censor|mitmproxy|fiddler|charles|burp|proxyman|clash|xray|v2ray|stealer|goodbyedpi|russian trusted (root|sub)|mincifry|mincomsvyaz|минкомсвязь|минцифр|нуц|roskazna|казначейство|adguard|kaspersky)")
+        $NotInAuthRoot = ($AuthRootTps.Count -gt 0 -and -not $InAuthRoot -and $Store -eq "Cert:\CurrentUser\Root")
+        if ($BadName -or $NotInAuthRoot) {
           $SusCerts += [pscustomobject]@{ Store = $Store; Subject = $Subj; Thumbprint = $_.Thumbprint; PsPath = $_.PSPath }
         }
       }
@@ -2817,6 +2982,7 @@ function Invoke-ZondFix {
         if ($Fe.Hive -eq "HKLM:" -and -not $IsAdmin) {
           Write-Host "      [!] Для удаления $($Fe.Path)\$($Fe.Name) нужны права администратора." -ForegroundColor Yellow
         } else {
+          Backup-RegKeyOnce $Fe.Path ("ext-forcelist-" + $Fe.Hive.TrimEnd(':') + "-" + $Fe.Name)
           Remove-ItemProperty -LiteralPath $Fe.Path -Name $Fe.Name -ErrorAction SilentlyContinue
           Write-Host "      [ok] Удалено $($Fe.Path)\$($Fe.Name)" -ForegroundColor Green
           $RemovedAny = $true
@@ -2846,15 +3012,688 @@ function Invoke-ZondFix {
   }
 }
 
-switch ($Mode) {
-  "baseline"   { Invoke-ZondBaseline; exit 0 }
-  "probe"      { Invoke-ZondProbe; exit 0 }
-  "scan"       { Invoke-ZondScan $TargetPath; exit 0 }
-  "rollback"   { Invoke-ZondRollback; exit 0 }
-  "deep"       { Invoke-ZondDeepScan; exit 0 }
-  "longstream" { Invoke-ZondLongStream $DurationSec; exit 0 }
-  "fix"        { Invoke-ZondFix; exit 0 }
+function Invoke-ZondKernelCheck {
+  $OutDir = Get-ZondOutputDir
+  $OutFile = Join-Path $OutDir "zond-kernel-report.json"
+  $MdFile = Join-Path $OutDir "zond-kernel-summary.md"
+  $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+  Write-Host ""
+  Write-Host "[zond] Проверка целостности ядра и драйверов (user mode, без своего драйвера)..." -ForegroundColor DarkYellow
+  if (-not $IsAdmin) {
+    Write-Host "  Совет: без прав администратора Secure Boot, bcdedit и часть драйверов могут быть недоступны." -ForegroundColor Yellow
+  }
+
+  $K1 = Start-StepDots "[1/5] Secure Boot, VBS / HVCI и Blocklist"
+  $SecureBootState = "unknown"
+  $SecureBootDetail = "н/д (нет прав или Legacy BIOS)"
+  try {
+    $Sb = Confirm-SecureBootUEFI -ErrorAction Stop
+    if ($Sb) { $SecureBootState = "enabled"; $SecureBootDetail = "включён (UEFI)" }
+    else { $SecureBootState = "disabled"; $SecureBootDetail = "выключен (UEFI)" }
+  } catch {
+    if ($_.Exception.Message -match "(?i)not supported|legacy|variable") {
+      $SecureBootState = "unsupported"
+      $SecureBootDetail = "не поддерживается / Legacy BIOS"
+    }
+  }
+
+  $VbsStatus = "unknown"
+  $HvciStatus = "unknown"
+  $CgStatus = "unknown"
+  try {
+    $Dg = Get-CimInstance -Namespace "root\Microsoft\Windows\DeviceGuard" -ClassName Win32_DeviceGuard -ErrorAction Stop
+    if ($Dg) {
+      $VbsStatus = switch ([int]$Dg.VirtualizationBasedSecurityStatus) {
+        0 { "disabled" }
+        1 { "configured" }
+        2 { "running" }
+        default { "unknown" }
+      }
+      $RunSvcs = @($Dg.SecurityServicesRunning)
+      $HvciStatus = if ($RunSvcs -contains 2) { "running" } else { "disabled" }
+      $CgStatus = if ($RunSvcs -contains 1) { "running" } else { "disabled" }
+    }
+  } catch {}
+  try {
+    $HvciKey = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" -ErrorAction SilentlyContinue
+    if ($HvciKey -and $null -ne $HvciKey.Enabled -and $HvciStatus -eq "unknown") {
+      $HvciStatus = if ($HvciKey.Enabled -eq 1) { "enabled_reg" } else { "disabled" }
+    }
+  } catch {}
+
+  $BlocklistState = "unknown"
+  try {
+    $CiCfg = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config" -ErrorAction SilentlyContinue
+    if ($CiCfg -and $null -ne $CiCfg.VulnerableDriverBlocklistEnable) {
+      $BlocklistState = if ($CiCfg.VulnerableDriverBlocklistEnable -eq 1) { "enabled" } else { "disabled" }
+    }
+  } catch {}
+
+  $IntegrityFlags = @()
+  if ($SecureBootState -eq "disabled") { $IntegrityFlags += [ordered]@{ area = "SecureBoot"; severity = "warning"; detail = "Secure Boot выключен в UEFI" } }
+  if ($HvciStatus -eq "disabled") { $IntegrityFlags += [ordered]@{ area = "HVCI"; severity = "warning"; detail = "Изоляция ядра (Memory Integrity / HVCI) выключена" } }
+  if ($BlocklistState -eq "disabled") { $IntegrityFlags += [ordered]@{ area = "DriverBlocklist"; severity = "warning"; detail = "Список блокировки уязвимых драйверов Microsoft выключен" } }
+  Stop-StepDots $K1 ($IntegrityFlags.Count -eq 0) $(if ($IntegrityFlags.Count -gt 0) { "замечаний: $($IntegrityFlags.Count)" } else { "" }) "Yellow"
+
+  $K2 = Start-StepDots "[2/5] Политики загрузки (bcdedit / Code Integrity)"
+  $BootFlags = @()
+  $TestSigning = $false
+  $NoIntegrity = $false
+  $KernelDebug = $false
+  $BcdAvailable = $false
+  try {
+    $BcdOut = @(bcdedit /enum "{current}" 2>$null)
+    if ($BcdOut.Count -gt 0) {
+      $BcdAvailable = $true
+      $BcdText = $BcdOut -join "`n"
+      if ($BcdText -match "(?im)^testsigning\s+(yes|да)\b") {
+        $TestSigning = $true
+        $BootFlags += [ordered]@{ area = "bcdedit"; severity = "danger"; detail = "testsigning = Yes (разрешены тестовые/неподписанные драйверы)" }
+      }
+      if ($BcdText -match "(?im)^nointegritychecks\s+(yes|да)\b|DISABLE_INTEGRITY_CHECKS") {
+        $NoIntegrity = $true
+        $BootFlags += [ordered]@{ area = "bcdedit"; severity = "danger"; detail = "Проверка подписи драйверов отключена (nointegritychecks / DISABLE_INTEGRITY_CHECKS)" }
+      }
+      if ($BcdText -match "(?im)^debug\s+(yes|да)\b") {
+        $KernelDebug = $true
+        $BootFlags += [ordered]@{ area = "bcdedit"; severity = "warning"; detail = "Включена отладка ядра (debug = Yes)" }
+      }
+    }
+  } catch {}
+  Stop-StepDots $K2 ($BootFlags.Count -eq 0) $(if (-not $BcdAvailable) { "н/д" } elseif ($BootFlags.Count -gt 0) { "флагов: $($BootFlags.Count)" } else { "" }) $(if ($TestSigning -or $NoIntegrity) { "Red" } else { "Yellow" })
+
+  $K3 = Start-StepDots "[3/5] Загруженные драйверы, подписи и BYOVD"
+  $SysRoot = ($env:SystemRoot).TrimEnd("\")
+  $DriverRiskyDirRe = '(?i)\\(temp|tmp|users\\public|downloads|\$recycle\.bin|appdata)\\'
+  $ByovdHigh = @("capcom.sys", "iqvw64e.sys", "dbutil_2_3.sys", "dbutildrv2.sys", "dbk64.sys", "mhyprot2.sys", "mhyprot3.sys", "echodrv.sys", "truesight.sys", "gmer.sys", "zam64.sys", "zamguard64.sys")
+  $ByovdWarn = @("gdrv.sys", "gdrv2.sys", "rtcore64.sys", "rtcore32.sys", "speedfan.sys", "winring0.sys", "winring0x64.sys", "ene.sys", "eneio64.sys", "atszio64.sys", "aswarpot.sys", "procexp152.sys", "kprocesshacker.sys", "bs_def64.sys", "asio64.sys", "msio64.sys")
+
+  function Resolve-DriverPath([string]$RawPath) {
+    if (-not $RawPath) { return "" }
+    $P = [System.Environment]::ExpandEnvironmentVariables($RawPath.Trim().Trim('"'))
+    if ($P -match '^\\\?\?\\(.+)$') { $P = $Matches[1] }
+    if ($P -match '(?i)^\\SystemRoot\\(.+)$') { $P = "$SysRoot\$($Matches[1])" }
+    elseif ($P -match '(?i)^system32\\(.+)$') { $P = "$SysRoot\System32\$($Matches[1])" }
+    elseif ($P -match '(?i)^drivers\\(.+)$') { $P = "$SysRoot\System32\drivers\$($Matches[1])" }
+    return $P
+  }
+
+  $RunningDrivers = @()
+  $DriverFindings = @()
+  $DriverSigCache = @{}
+  try { $RunningDrivers = @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Running" }) } catch {}
+  $ScmDriverNames = @()
+  foreach ($D in $RunningDrivers) {
+    $ScmDriverNames += ([string]$D.Name).ToLower()
+    $DPath = Resolve-DriverPath ([string]$D.PathName)
+    $DFile = if ($DPath) { [System.IO.Path]::GetFileName($DPath).ToLower() } else { ([string]$D.Name).ToLower() + ".sys" }
+    $Reasons = @()
+    $Sev = "ok"
+    $SigStatus = "Skipped"
+    $Publisher = ""
+
+    if ($ByovdHigh -contains $DFile) {
+      $Reasons += "известный уязвимый/эксплойт-драйвер (BYOVD)"
+      $Sev = "danger"
+    } elseif ($ByovdWarn -contains $DFile) {
+      $Reasons += "драйвер из списка BYOVD (часто ставят утилиты для кулеров/RGB/мониторинга)"
+      if ($Sev -eq "ok") { $Sev = "warning" }
+    }
+
+    if ($DPath -and -not (Test-Path -LiteralPath $DPath)) {
+      $Reasons += "файл драйвера не найден на диске"
+      if ($Sev -eq "ok") { $Sev = "warning" }
+    } elseif ($DPath -and $DPath -match $DriverRiskyDirRe) {
+      $Reasons += "загрузка драйвера из Temp/Downloads/Public/AppData"
+      $Sev = "danger"
+    }
+
+    # Проверяем Authenticode-подпись у всех запущенных драйверов (в т.ч. внутри System32\drivers)
+    if ($DPath -and (Test-Path -LiteralPath $DPath)) {
+      if ($DriverSigCache.ContainsKey($DPath)) {
+        $SigInfo = $DriverSigCache[$DPath]
+      } else {
+        $SigObj = $null
+        try { $SigObj = Get-AuthenticodeSignature -LiteralPath $DPath -ErrorAction SilentlyContinue } catch {}
+        $SigInfo = @{
+          Status = if ($SigObj) { [string]$SigObj.Status } else { "Unknown" }
+          Signer = if ($SigObj -and $SigObj.SignerCertificate) { [string]$SigObj.SignerCertificate.Subject } else { "" }
+        }
+        $DriverSigCache[$DPath] = $SigInfo
+      }
+      $SigStatus = $SigInfo.Status
+      $Publisher = $SigInfo.Signer
+      if ($SigStatus -in @("HashMismatch", "UnknownError")) {
+        $Reasons += "битая подпись ($SigStatus)"
+        $Sev = "danger"
+      } elseif ($SigStatus -eq "NotSigned") {
+        $Reasons += "неподписанный драйвер (NotSigned)"
+        $Sev = "danger"
+      }
+    }
+
+    if ($Sev -ne "ok") {
+      $DriverFindings += [ordered]@{
+        name = [string]$D.Name
+        displayName = [string]$D.DisplayName
+        file = $DFile
+        path = $DPath
+        signature = $SigStatus
+        publisher = $Publisher
+        severity = $Sev
+        reasons = ($Reasons -join "; ")
+      }
+    }
+  }
+  $HasDangerDrv = (@($DriverFindings | Where-Object { $_.severity -eq "danger" }).Count -gt 0)
+  Stop-StepDots $K3 ($DriverFindings.Count -eq 0) $(if ($DriverFindings.Count -gt 0) { "флагов: $($DriverFindings.Count)" } else { "проверено: $($RunningDrivers.Count)" }) $(if ($HasDangerDrv) { "Red" } else { "Yellow" })
+
+  $K4 = Start-StepDots "[4/5] Кросс-проверка WMI / SCM / реестр / диск"
+  $MismatchFindings = @()
+  $RegistryDriverFlags = @()
+  $RecentSysDrivers = @()
+  $ScActive = @()
+  try {
+    $ScOut = @(sc.exe query type= driver state= active 2>$null)
+    foreach ($Line in $ScOut) {
+      if ($Line -match '^\s*SERVICE_NAME:\s*(\S+)') {
+        $ScActive += $Matches[1].ToLower()
+      }
+    }
+  } catch {}
+
+  $RegDriverNames = @()
+  try {
+    $SvcKeys = Get-ChildItem -Path "HKLM:\SYSTEM\CurrentControlSet\Services" -ErrorAction SilentlyContinue
+    foreach ($Sk in $SvcKeys) {
+      try {
+        $Props = Get-ItemProperty -LiteralPath $Sk.PSPath -ErrorAction SilentlyContinue
+        if (-not $Props -or $null -eq $Props.Type) { continue }
+        $T = [int]$Props.Type
+        if ($T -notin @(1, 2, 8)) { continue }
+        $NameLow = $Sk.PSChildName.ToLower()
+        $RegDriverNames += $NameLow
+        $RawImg = [string]$Props.ImagePath
+        if ($RawImg) {
+          $ResImg = Resolve-DriverPath $RawImg
+          if ($ResImg -match $DriverRiskyDirRe) {
+            $RegistryDriverFlags += [ordered]@{ name = $Sk.PSChildName; path = $ResImg; severity = "danger"; detail = "Драйвер в реестре указывает на Temp/Downloads/Public/AppData" }
+          } elseif ($Props.Start -in @(0, 1, 2) -and $ResImg -notmatch '(?i)^\\Driver\\' -and -not (Test-Path -LiteralPath $ResImg)) {
+            $RegistryDriverFlags += [ordered]@{ name = $Sk.PSChildName; path = $ResImg; severity = "info"; detail = "Автозагружаемый драйвер в реестре ссылается на отсутствующий файл (часто хвост после удаления ПО)" }
+          }
+        }
+      } catch {}
+    }
+  } catch {}
+
+  if ($ScActive.Count -gt 0 -and $ScmDriverNames.Count -gt 0) {
+    $OnlySc = @($ScActive | Where-Object { $ScmDriverNames -notcontains $_ } | Select-Object -Unique)
+    $OnlyWmi = @($ScmDriverNames | Where-Object { $ScActive -notcontains $_ } | Select-Object -Unique)
+    foreach ($Name in ($OnlySc | Select-Object -First 10)) {
+      $MismatchFindings += [ordered]@{ source = "SCM-only"; name = $Name; severity = "warning"; detail = "Есть в sc query, но отсутствует в WMI Win32_SystemDriver" }
+    }
+    foreach ($Name in ($OnlyWmi | Select-Object -First 10)) {
+      $MismatchFindings += [ordered]@{ source = "WMI-only"; name = $Name; severity = "warning"; detail = "Есть в WMI Win32_SystemDriver, но отсутствует в sc query" }
+    }
+  }
+  if ($RegDriverNames.Count -gt 0 -and $ScmDriverNames.Count -gt 0) {
+    $ActiveAll = @($ScmDriverNames + $ScActive | Select-Object -Unique)
+    $NoReg = @($ActiveAll | Where-Object { $RegDriverNames -notcontains $_ } | Select-Object -Unique)
+    foreach ($Name in ($NoReg | Select-Object -First 10)) {
+      $MismatchFindings += [ordered]@{ source = "No-Registry"; name = $Name; severity = "warning"; detail = "Активный драйвер отсутствует в HKLM\SYSTEM\CurrentControlSet\Services" }
+    }
+  }
+
+  $DriversDir = Join-Path $SysRoot "System32\drivers"
+  if (Test-Path -LiteralPath $DriversDir) {
+    try {
+      $Cutoff = (Get-Date).AddDays(-7)
+      $RecentFiles = @(Get-ChildItem -LiteralPath $DriversDir -Filter "*.sys" -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $Cutoff } | Sort-Object LastWriteTime -Descending | Select-Object -First 10)
+      foreach ($Rf in $RecentFiles) {
+        $RecentSysDrivers += [ordered]@{
+          file = $Rf.Name
+          modified = $Rf.LastWriteTime.ToString("yyyy-MM-dd HH:mm")
+          size = $Rf.Length
+        }
+      }
+    } catch {}
+  }
+  $RegDangerCount = @($RegistryDriverFlags | Where-Object { $_.severity -eq "danger" }).Count
+  Stop-StepDots $K4 ($MismatchFindings.Count -eq 0 -and $RegDangerCount -eq 0) $(if ($MismatchFindings.Count -gt 0 -or $RegDangerCount -gt 0) { "расхождений: $($MismatchFindings.Count + $RegDangerCount)" } else { "" }) $(if ($RegDangerCount -gt 0) { "Red" } else { "Yellow" })
+
+  $K5 = Start-StepDots "[5/5] Журнал Code Integrity (последние 7 дней)"
+  $CiLogStatus = "ok"
+  $CiLogFindings = @()
+  try {
+    $CiEvents = @(Get-WinEvent -FilterHashtable @{
+      LogName = "Microsoft-Windows-CodeIntegrity/Operational"
+      Id = 3001, 3002, 3004, 3033, 3034, 3077, 3091, 3092
+      StartTime = (Get-Date).AddDays(-7)
+    } -MaxEvents 40 -ErrorAction Stop)
+    $SeenCi = @{}
+    foreach ($Ev in $CiEvents) {
+      $FirstLine = (([string]$Ev.Message) -split "`r?`n")[0].Trim()
+      if (-not $FirstLine) { $FirstLine = "Event $($Ev.Id)" }
+      $Key = "$($Ev.Id)|$FirstLine"
+      if ($SeenCi.ContainsKey($Key)) { continue }
+      $SeenCi[$Key] = $true
+      $EvSev = if ($Ev.Id -in @(3004, 3033, 3034, 3077)) { "warning" } else { "info" }
+      $CiLogFindings += [ordered]@{
+        time = $Ev.TimeCreated.ToString("yyyy-MM-dd HH:mm")
+        eventId = [int]$Ev.Id
+        severity = $EvSev
+        message = $FirstLine
+      }
+      if ($CiLogFindings.Count -ge 15) { break }
+    }
+  } catch {
+    if ($_.Exception.Message -match "(?i)no events were found") {
+      $CiLogStatus = "empty"
+    } else {
+      $CiLogStatus = "unavailable"
+    }
+  }
+  $CiWarnCount = @($CiLogFindings | Where-Object { $_.severity -eq "warning" }).Count
+  Stop-StepDots $K5 ($CiWarnCount -eq 0) $(if ($CiLogStatus -eq "unavailable") { "н/д" } elseif ($CiLogFindings.Count -gt 0) { "событий: $($CiLogFindings.Count)" } else { "" }) "Yellow"
+
+  $AllHigh = ($TestSigning -or $NoIntegrity -or $HasDangerDrv -or $RegDangerCount -gt 0)
+  $AllWarn = ($IntegrityFlags.Count -gt 0 -or $BootFlags.Count -gt 0 -or $DriverFindings.Count -gt 0 -or $MismatchFindings.Count -gt 0 -or $CiWarnCount -gt 0)
+  $Overall = if ($AllHigh) { "Есть критичные находки" } elseif ($AllWarn) { "Есть предупреждения" } else { "Явных находок в user mode нет" }
+  $OverallCol = if ($AllHigh) { "Red" } elseif ($AllWarn) { "Yellow" } else { "Green" }
+
+  Write-Host ""
+  Write-Host "================ ЦЕЛОСТНОСТЬ ЯДРА И ДРАЙВЕРЫ ================" -ForegroundColor DarkYellow
+  Write-Host "  Уровни: [!] критично   [~] предупреждение   [i] информация (user mode)" -ForegroundColor DarkGray
+  Write-Host ""
+  Write-Host "[1. Состояние защиты ядра]" -ForegroundColor White
+  Write-Host ("  Secure Boot:      {0} ({1})" -f $SecureBootState, $SecureBootDetail) -ForegroundColor $(if ($SecureBootState -eq "enabled") { "Green" } elseif ($SecureBootState -eq "disabled") { "Yellow" } else { "Gray" })
+  Write-Host ("  VBS:              {0}" -f $VbsStatus) -ForegroundColor $(if ($VbsStatus -eq "running") { "Green" } else { "Gray" })
+  Write-Host ("  HVCI (Memory):    {0}" -f $HvciStatus) -ForegroundColor $(if ($HvciStatus -eq "running") { "Green" } elseif ($HvciStatus -eq "disabled") { "Yellow" } else { "Gray" })
+  Write-Host ("  Credential Guard: {0}" -f $CgStatus) -ForegroundColor Gray
+  Write-Host ("  Driver Blocklist: {0}" -f $BlocklistState) -ForegroundColor $(if ($BlocklistState -eq "enabled") { "Green" } elseif ($BlocklistState -eq "disabled") { "Yellow" } else { "Gray" })
+
+  Write-Host ""
+  Write-Host "[2. Политики загрузки (bcdedit)]" -ForegroundColor White
+  if (-not $BcdAvailable) {
+    Write-Host "  [i] bcdedit недоступен (нужны права администратора)." -ForegroundColor DarkGray
+  } elseif ($BootFlags.Count -eq 0) {
+    Write-Host "  [ok] testsigning / nointegritychecks / debug выключены." -ForegroundColor Green
+  } else {
+    foreach ($Bf in $BootFlags) {
+      Write-Host ("  [{0}] {1}" -f $(if ($Bf.severity -eq "danger") { "!" } else { "~" }), $Bf.detail) -ForegroundColor $(if ($Bf.severity -eq "danger") { "Red" } else { "Yellow" })
+    }
+  }
+
+  Write-Host ""
+  Write-Host "[3. Загруженные драйверы (активных: $($RunningDrivers.Count), флагов: $($DriverFindings.Count))]" -ForegroundColor White
+  if ($DriverFindings.Count -eq 0) {
+    Write-Host "  [ok] Подозрительных, неподписанных или известных BYOVD-драйверов не найдено." -ForegroundColor Green
+  } else {
+    foreach ($Df in ($DriverFindings | Sort-Object @{ Expression = { if ($_.severity -eq "danger") { 0 } else { 1 } } } | Select-Object -First 20)) {
+      $Col = if ($Df.severity -eq "danger") { "Red" } else { "Yellow" }
+      $Tag = if ($Df.severity -eq "danger") { "[!]" } else { "[~]" }
+      Write-Host ("  {0} {1,-20} [{2}] {3}" -f $Tag, $Df.file, $Df.signature, $Df.reasons) -ForegroundColor $Col
+      if ($Df.path) { Write-Host ("      {0}" -f $Df.path) -ForegroundColor DarkGray }
+    }
+    Write-Host "      Пояснение: драйверы WinRing0/RTCore/ENE/SpeedFan часто ставят обычные утилиты для кулеров и RGB." -ForegroundColor DarkGray
+  }
+
+  Write-Host ""
+  Write-Host "[4. Кросс-проверка WMI / SCM / реестр / диск (расхождений: $($MismatchFindings.Count))]" -ForegroundColor White
+  if ($MismatchFindings.Count -eq 0 -and $RegistryDriverFlags.Count -eq 0) {
+    Write-Host "  [ok] Расхождений между WMI, sc query и реестром драйверов не найдено." -ForegroundColor Green
+  } else {
+    foreach ($Mf in $MismatchFindings) {
+      Write-Host ("  [~] [{0}] {1} - {2}" -f $Mf.source, $Mf.name, $Mf.detail) -ForegroundColor Yellow
+    }
+    foreach ($Rf in ($RegistryDriverFlags | Select-Object -First 10)) {
+      $RCol = if ($Rf.severity -eq "danger") { "Red" } else { "DarkGray" }
+      $RTag = if ($Rf.severity -eq "danger") { "[!]" } else { "[i]" }
+      Write-Host ("  {0} [реестр] {1} - {2}" -f $RTag, $Rf.name, $Rf.detail) -ForegroundColor $RCol
+      if ($Rf.path) { Write-Host ("      {0}" -f $Rf.path) -ForegroundColor DarkGray }
+    }
+  }
+  if ($RecentSysDrivers.Count -gt 0) {
+    Write-Host ("  [i] Свежие файлы в System32\drivers (7 дней): {0}" -f (($RecentSysDrivers | ForEach-Object { "$($_.file) ($($_.modified))" } | Select-Object -First 5) -join ", ")) -ForegroundColor DarkGray
+  }
+
+  Write-Host ""
+  Write-Host "[5. Журнал Code Integrity (7 дней, событий: $($CiLogFindings.Count))]" -ForegroundColor White
+  if ($CiLogStatus -eq "unavailable") {
+    Write-Host "  [i] Журнал CodeIntegrity/Operational недоступен (возможно, нужны права администратора)." -ForegroundColor DarkGray
+  } elseif ($CiLogFindings.Count -eq 0) {
+    Write-Host "  [ok] Событий блокировки или ошибок подписи драйверов за 7 дней нет." -ForegroundColor Green
+  } else {
+    foreach ($Ce in ($CiLogFindings | Select-Object -First 10)) {
+      $CCol = if ($Ce.severity -eq "warning") { "Yellow" } else { "DarkGray" }
+      $CTag = if ($Ce.severity -eq "warning") { "[~]" } else { "[i]" }
+      Write-Host ("  {0} {1} [ID {2}] {3}" -f $CTag, $Ce.time, $Ce.eventId, $Ce.message) -ForegroundColor $CCol
+    }
+  }
+
+  Write-Host ""
+  Write-Host "  Итог: $Overall" -ForegroundColor $OverallCol
+  Write-Host "  Важно: отсутствие находок в user mode НЕ доказывает отсутствие руткита уровня ядра." -ForegroundColor DarkGray
+
+  $KernelReport = [ordered]@{
+    schemaVersion = "1.1"
+    type = "kernel-integrity"
+    platform = "windows"
+    isAdmin = $IsAdmin
+    createdAt = (Get-Date).ToString("o")
+    overall = $Overall
+    secureBoot = $SecureBootState
+    vbs = $VbsStatus
+    hvci = $HvciStatus
+    credentialGuard = $CgStatus
+    vulnerableDriverBlocklist = $BlocklistState
+    bootFlags = $BootFlags
+    integrityFlags = $IntegrityFlags
+    runningDriversCount = $RunningDrivers.Count
+    driverFindings = $DriverFindings
+    scmWmiMismatches = $MismatchFindings
+    registryDriverFlags = $RegistryDriverFlags
+    recentSysDrivers = $RecentSysDrivers
+    codeIntegrityLogStatus = $CiLogStatus
+    codeIntegrityEvents = $CiLogFindings
+    disclaimer = "User-mode check cannot prove absence of a kernel rootkit."
+  }
+  [System.IO.File]::WriteAllText($OutFile, ($KernelReport | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+
+  $KMd = @(
+    "# zond — целостность ядра (Windows)",
+    "",
+    "- Дата: $((Get-Date).ToString('yyyy-MM-dd HH:mm'))",
+    "- Итог: $Overall",
+    "- Secure Boot: $SecureBootState",
+    "- VBS / HVCI: $VbsStatus / $HvciStatus",
+    "- Vulnerable Driver Blocklist: $BlocklistState",
+    "- Активных драйверов: $($RunningDrivers.Count) (флагов: $($DriverFindings.Count))",
+    "- Расхождений WMI/SCM/реестр: $($MismatchFindings.Count)",
+    "- Событий Code Integrity (7 дней): $($CiLogFindings.Count) ($CiLogStatus)",
+    ""
+  )
+  if ($BootFlags.Count -gt 0) {
+    $KMd += "## Флаги загрузки"
+    foreach ($Bf in $BootFlags) { $KMd += "- [$($Bf.severity)] $($Bf.detail)" }
+    $KMd += ""
+  }
+  if ($DriverFindings.Count -gt 0) {
+    $KMd += "## Драйверы с замечаниями"
+    foreach ($Df in ($DriverFindings | Select-Object -First 15)) { $KMd += "- [$($Df.severity)] ``$($Df.file)`` [$($Df.signature)] — $(Hide-ZondUserPath $Df.reasons)" }
+    $KMd += ""
+  }
+  if ($MismatchFindings.Count -gt 0) {
+    $KMd += "## Расхождения WMI / SCM / реестр"
+    foreach ($Mf in $MismatchFindings) { $KMd += "- [$($Mf.severity)] [$($Mf.source)] ``$($Mf.name)`` — $($Mf.detail)" }
+    $KMd += ""
+  }
+  if ($CiLogFindings.Count -gt 0) {
+    $KMd += "## События Code Integrity (7 дней)"
+    foreach ($Ce in ($CiLogFindings | Select-Object -First 10)) { $KMd += "- [$($Ce.severity)] $($Ce.time) [ID $($Ce.eventId)] $(Hide-ZondUserPath $Ce.message)" }
+    $KMd += ""
+  }
+  $KMd += "> Отсутствие находок в user mode не доказывает отсутствие руткита уровня ядра."
+  [System.IO.File]::WriteAllText($MdFile, ($KMd -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+  Write-Host ""
+  Write-Host "[zond] Отчёт целостности ядра сохранён: $OutFile" -ForegroundColor Green
+  Write-Host "[zond] Короткая сводка для Issues: $MdFile" -ForegroundColor Green
 }
+
+function Show-ZondPendingOfflineReport {
+  $MarkerDir = Join-Path $env:USERPROFILE ".zond"
+  $MarkerPath = Join-Path $MarkerDir "offline-scan-pending.json"
+  if (-not (Test-Path -LiteralPath $MarkerPath)) { return }
+
+  $StartedAt = (Get-Date).AddHours(-24)
+  try {
+    $Meta = Get-Content -LiteralPath $MarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($Meta -and $Meta.startedAt) {
+      $StartedAt = [datetime]::Parse([string]$Meta.startedAt)
+    }
+  } catch {}
+
+  # Remove RunOnce residue if still present
+  try { Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "ZondOfflineReport" -ErrorAction SilentlyContinue } catch {}
+
+  Write-Host ""
+  Write-Host "================ ОТЧЁТ DEFENDER OFFLINE ================" -ForegroundColor DarkYellow
+  Write-Host ("  Запуск сканирования: {0}" -f $StartedAt.ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Gray
+
+  $Since = $StartedAt.AddMinutes(-2)
+  $EventsOut = @()
+  $DefStatus = "ok"
+  try {
+    $DefEvents = @(Get-WinEvent -FilterHashtable @{
+      LogName = "Microsoft-Windows-Windows Defender/Operational"
+      Id = 1000, 1001, 1002, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1116, 1117, 1118, 1119, 2030
+      StartTime = $Since
+    } -MaxEvents 60 -ErrorAction Stop | Sort-Object TimeCreated)
+    foreach ($Ev in $DefEvents) {
+      $Msg = (([string]$Ev.Message) -split "`r?`n")[0].Trim()
+      if (-not $Msg) { $Msg = "Event $($Ev.Id)" }
+      $Sev = if ($Ev.Id -in @(1006, 1008, 1010, 1116, 1118, 1119)) { "danger" }
+             elseif ($Ev.Id -in @(1002, 1005, 1007, 1117)) { "warning" }
+             else { "info" }
+      $EventsOut += [ordered]@{
+        time = $Ev.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+        eventId = [int]$Ev.Id
+        severity = $Sev
+        message = $Msg
+      }
+    }
+  } catch {
+    if ($_.Exception.Message -match "(?i)no events were found") {
+      $DefStatus = "empty"
+    } else {
+      $DefStatus = "unavailable"
+    }
+  }
+
+  $ThreatsOut = @()
+  try {
+    $Dets = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge $Since })
+    foreach ($Dt in $Dets) {
+      $Res = if ($Dt.Resources) { ($Dt.Resources -join "; ") } else { "" }
+      $ThreatsOut += [ordered]@{
+        time = if ($Dt.InitialDetectionTime) { $Dt.InitialDetectionTime.ToString("yyyy-MM-dd HH:mm:ss") } else { "" }
+        threatId = [string]$Dt.ThreatID
+        actionSuccess = [bool]$Dt.ActionSuccess
+        resources = $Res
+      }
+    }
+  } catch {}
+
+  $ScanCompleted = (@($EventsOut | Where-Object { $_.eventId -eq 1001 }).Count -gt 0)
+  $ScanFailed = (@($EventsOut | Where-Object { $_.eventId -in @(1002, 1005) }).Count -gt 0)
+  $ThreatEventCount = @($EventsOut | Where-Object { $_.eventId -in @(1006, 1116) }).Count
+
+  if ($ThreatsOut.Count -gt 0 -or $ThreatEventCount -gt 0) {
+    $SummaryLine = "Обнаружены угрозы ($($ThreatsOut.Count) записей в Defender, событий: $ThreatEventCount)"
+    $SummaryCol = "Red"
+  } elseif ($ScanCompleted) {
+    $SummaryLine = "Сканирование завершено, угроз не обнаружено"
+    $SummaryCol = "Green"
+  } elseif ($ScanFailed) {
+    $SummaryLine = "Сканирование было прервано или завершилось с ошибкой"
+    $SummaryCol = "Yellow"
+  } elseif ($DefStatus -eq "unavailable") {
+    $SummaryLine = "Журнал Defender недоступен (возможно, нужны права администратора)"
+    $SummaryCol = "Yellow"
+  } else {
+    $SummaryLine = "События завершения пока не появились в журнале Defender"
+    $SummaryCol = "Gray"
+  }
+  Write-Host ("  Итог: {0}" -f $SummaryLine) -ForegroundColor $SummaryCol
+
+  if ($ThreatsOut.Count -gt 0) {
+    Write-Host ""
+    Write-Host "[Найденные угрозы]" -ForegroundColor Red
+    foreach ($Th in ($ThreatsOut | Select-Object -First 15)) {
+      Write-Host ("  [!] {0}  ID={1}  обезврежено={2}" -f $Th.time, $Th.threatId, $Th.actionSuccess) -ForegroundColor Red
+      if ($Th.resources) { Write-Host ("      {0}" -f $Th.resources) -ForegroundColor DarkGray }
+    }
+  }
+
+  if ($EventsOut.Count -gt 0) {
+    Write-Host ""
+    Write-Host ("[События Windows Defender ({0})]" -f $EventsOut.Count) -ForegroundColor White
+    foreach ($Ev in ($EventsOut | Select-Object -First 15)) {
+      $Col = if ($Ev.severity -eq "danger") { "Red" } elseif ($Ev.severity -eq "warning") { "Yellow" } else { "DarkGray" }
+      $Tag = if ($Ev.severity -eq "danger") { "[!]" } elseif ($Ev.severity -eq "warning") { "[~]" } else { "[i]" }
+      Write-Host ("  {0} {1} [ID {2}] {3}" -f $Tag, $Ev.time, $Ev.eventId, $Ev.message) -ForegroundColor $Col
+    }
+  }
+
+  $OutDir = Get-ZondOutputDir
+  $OutFile = Join-Path $OutDir "zond-offline-defender-report.json"
+  $MdFile = Join-Path $OutDir "zond-offline-defender-summary.md"
+  $Report = [ordered]@{
+    schemaVersion = "1.0"
+    type = "defender-offline-report"
+    startedAt = $StartedAt.ToString("o")
+    reportedAt = (Get-Date).ToString("o")
+    defenderLogStatus = $DefStatus
+    scanCompleted = $ScanCompleted
+    scanFailed = $ScanFailed
+    summary = $SummaryLine
+    threats = $ThreatsOut
+    events = $EventsOut
+  }
+  [System.IO.File]::WriteAllText($OutFile, ($Report | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+
+  $Md = @(
+    "# zond — отчёт Microsoft Defender Offline",
+    "",
+    "- Запуск сканирования: $($StartedAt.ToString('yyyy-MM-dd HH:mm:ss'))",
+    "- Итог: $SummaryLine",
+    "- Угроз (Get-MpThreatDetection): $($ThreatsOut.Count)",
+    "- Событий в журнале Defender: $($EventsOut.Count) ($DefStatus)",
+    ""
+  )
+  if ($ThreatsOut.Count -gt 0) {
+    $Md += "## Найденные угрозы"
+    foreach ($Th in ($ThreatsOut | Select-Object -First 15)) {
+      $Md += "- [!] $($Th.time) ID=$($Th.threatId) обезврежено=$($Th.actionSuccess) — $(Hide-ZondUserPath $Th.resources)"
+    }
+    $Md += ""
+  }
+  if ($EventsOut.Count -gt 0) {
+    $Md += "## События Defender"
+    foreach ($Ev in ($EventsOut | Select-Object -First 15)) {
+      $Md += "- [$($Ev.severity)] $($Ev.time) [ID $($Ev.eventId)] $(Hide-ZondUserPath $Ev.message)"
+    }
+    $Md += ""
+  }
+  [System.IO.File]::WriteAllText($MdFile, ($Md -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+  Write-Host ""
+  Write-Host "[zond] Отчёт сохранён: $OutFile" -ForegroundColor Green
+  Write-Host "[zond] Сводка для Issues: $MdFile" -ForegroundColor Green
+  Write-Host "=========================================================" -ForegroundColor DarkYellow
+
+  try { Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+function Invoke-ZondOfflineScan {
+  $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if (-not $IsAdmin) {
+    Write-Host "[zond] Для запуска Microsoft Defender Offline нужны права администратора." -ForegroundColor Red
+    return
+  }
+  Write-Host ""
+  Write-Host "[zond] Внимание: будет запущен Microsoft Defender Offline (Start-MpWDOScan)." -ForegroundColor Yellow
+  Write-Host "  Компьютер немедленно перезагрузится и выполнит проверку диска до загрузки Windows и драйверов." -ForegroundColor Yellow
+  Write-Host "  Сохрани все открытые файлы перед подтверждением." -ForegroundColor Yellow
+  $Ans = Read-Host "Перезагрузить ПК и запустить офлайн-сканирование сейчас? (y/N)"
+  if ($Ans.Trim() -notmatch "^[yYдД]$") {
+    Write-Host "[zond] Отменено." -ForegroundColor Gray
+    return
+  }
+
+  $AutoOpenAns = Read-Host "Открыть zond автоматически после перезагрузки, чтобы показать отчёт? (Y/n)"
+  $AutoOpen = ($AutoOpenAns.Trim() -ne "n" -and $AutoOpenAns.Trim() -ne "N")
+
+  $MarkerDir = Join-Path $env:USERPROFILE ".zond"
+  $MarkerPath = Join-Path $MarkerDir "offline-scan-pending.json"
+  $BatPath = Join-Path (Split-Path -Parent $PSCommandPath) "zond-windows.bat"
+  if (-not (Test-Path -LiteralPath $MarkerDir)) {
+    New-Item -ItemType Directory -Path $MarkerDir -Force | Out-Null
+  }
+  $MarkerObj = [ordered]@{
+    startedAt = (Get-Date).ToString("o")
+    scriptPath = $PSCommandPath
+    batPath = if (Test-Path -LiteralPath $BatPath) { $BatPath } else { "" }
+    autoOpen = $AutoOpen
+  }
+  [System.IO.File]::WriteAllText($MarkerPath, ($MarkerObj | ConvertTo-Json -Depth 3), (New-Object System.Text.UTF8Encoding($false)))
+
+  if ($AutoOpen) {
+    $PsExeRo = (Get-Process -Id $PID).Path
+    if (-not $PsExeRo) { $PsExeRo = "powershell.exe" }
+    $LaunchCmd = "`"$PsExeRo`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    try {
+      Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "ZondOfflineReport" -Value $LaunchCmd -ErrorAction Stop
+    } catch {
+      Write-Host "[zond] Не удалось добавить автозапуск (RunOnce): отчёт всё равно покажется при ручном входе." -ForegroundColor DarkGray
+    }
+  }
+
+  try {
+    Start-MpWDOScan -ErrorAction Stop
+  } catch {
+    try { Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction SilentlyContinue } catch {}
+    try { Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "ZondOfflineReport" -ErrorAction SilentlyContinue } catch {}
+    Write-Host "[zond] Не удалось запустить Defender Offline: $($_.Exception.Message)" -ForegroundColor Red
+  }
+}
+
+function Test-ZondDeps {
+  $Missing = @()
+  $NeedPwsh = $false
+  if ($PSVersionTable.PSVersion.Major -lt 5) {
+    $Missing += "PowerShell 7"
+    $NeedPwsh = $true
+  }
+  foreach ($Tool in @("netsh.exe", "sc.exe", "reg.exe", "bcdedit.exe")) {
+    if (-not (Get-Command $Tool -ErrorAction SilentlyContinue)) {
+      $Missing += $Tool
+    }
+  }
+  try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { $Missing += "System.IO.Compression.FileSystem" }
+  if ($Missing.Count -eq 0) { return }
+
+  $ListStr = $Missing -join ", "
+  Write-Host ""
+  Write-Host "[zond] Не найдены компоненты: $ListStr" -ForegroundColor Yellow
+  if ($NeedPwsh -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+    $Ans = Read-Host "Установить недостающие компоненты ($ListStr)? (y/N)"
+    if ($Ans.Trim() -match "^[yYдД]$") {
+      & winget install --id Microsoft.PowerShell -e --accept-source-agreements --accept-package-agreements
+    } else {
+      Write-Host "[zond] Пропущено — часть проверок будет ограничена." -ForegroundColor DarkGray
+    }
+  } else {
+    Write-Host "  Проверь системный PATH или целостность Windows (sfc /scannow), если отсутствуют встроенные утилиты." -ForegroundColor DarkGray
+  }
+}
+
+switch ($Mode) {
+  "baseline"     { Invoke-ZondBaseline; exit 0 }
+  "probe"        { Invoke-ZondProbe; exit 0 }
+  "full"         { Invoke-ZondProbe; Invoke-ZondDeepScan; exit 0 }
+  "scan"         { Invoke-ZondScan $TargetPath; exit 0 }
+  "rollback"     { Invoke-ZondRollback; exit 0 }
+  "deep"         { Invoke-ZondDeepScan; exit 0 }
+  "kernel"       { Invoke-ZondKernelCheck; exit 0 }
+  "offline-scan" { Invoke-ZondOfflineScan; exit 0 }
+  "longstream"   { Invoke-ZondLongStream $DurationSec; exit 0 }
+  "fix"          { Invoke-ZondFix; exit 0 }
+}
+
+Test-ZondDeps
 
 while ($true) {
   $MIsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -2869,20 +3708,27 @@ while ($true) {
         [System.Windows.Forms.MessageBoxIcon]::Warning
       )
       if ($DlgRes -eq [System.Windows.Forms.DialogResult]::Yes) {
-        $BatPath = Join-Path (Split-Path -Parent $PSCommandPath) "zond-windows.bat"
-        if (Test-Path -LiteralPath $BatPath) {
-          Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"`"$BatPath`"`"" -Verb RunAs
-        } else {
-          Start-Process -FilePath "cmd.exe" -ArgumentList "/c powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
-        }
+        $PsExe = (Get-Process -Id $PID).Path
+        if (-not $PsExe) { $PsExe = "powershell.exe" }
+        $QuotedScript = '"' + $PSCommandPath + '"'
+        Start-Process -FilePath $PsExe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $QuotedScript) -Verb RunAs
         exit 99
       }
     } catch {}
   }
+  Show-ZondPendingOfflineReport
   $MBase = if (Test-Path -LiteralPath (Join-Path $BackupDir "baseline.json")) { "есть" } else { "нет" }
-  $MDefPol = Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection" -ErrorAction SilentlyContinue
-  $MDefBase = Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender" -ErrorAction SilentlyContinue
-  $MDef = if (($MDefPol -and $MDefPol.DisableRealtimeMonitoring -eq 1) -or ($MDefBase -and $MDefBase.DisableAntiSpyware -eq 1)) { "OFF" } else { "ON" }
+  $MDef = "ON"
+  try {
+    $MpStat = Get-MpComputerStatus -ErrorAction Stop
+    if ($null -ne $MpStat.RealTimeProtectionEnabled) {
+      $MDef = if ($MpStat.RealTimeProtectionEnabled) { "ON" } else { "OFF" }
+    }
+  } catch {
+    $MDefPol = Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection" -ErrorAction SilentlyContinue
+    $MDefBase = Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender" -ErrorAction SilentlyContinue
+    $MDef = if (($MDefPol -and $MDefPol.DisableRealtimeMonitoring -eq 1) -or ($MDefBase -and $MDefBase.DisableAntiSpyware -eq 1)) { "OFF" } else { "ON" }
+  }
   $MInet = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
   $MProxy = if ($MInet -and ($MInet.ProxyEnable -eq 1 -or -not [string]::IsNullOrWhiteSpace($MInet.AutoConfigURL))) { "ON" } else { "OFF" }
 
@@ -2892,30 +3738,34 @@ while ($true) {
   Write-Host ("  Снимок: [{0}]   Defender: [{1}]   Прокси: [{2}]" -f $MBase, $MDef, $MProxy) -ForegroundColor Gray
   Write-Host "============================================================" -ForegroundColor DarkYellow
   Write-Host ""
-  Write-Host ":: СЕТЬ И ДИАГНОСТИКА" -ForegroundColor DarkGray
-  Write-Host "  [1] Диагностика сети" -ForegroundColor White
+  Write-Host ":: ДИАГНОСТИКА" -ForegroundColor DarkGray
+  Write-Host "  [1] Полная проверка сети и системы    [+ 3 мин тест]" -ForegroundColor White
   Write-Host ("  [2] Сохранить снимок сети             [{0}]" -f $MBase) -ForegroundColor White
   Write-Host ""
   Write-Host ":: БЕЗОПАСНОСТЬ" -ForegroundColor DarkGray
   Write-Host "  [3] Проверить папку, файл или .zip" -ForegroundColor White
-  Write-Host "  [4] Глубокая проверка системы         [+ 3 мин тест]" -ForegroundColor White
+  Write-Host "  [4] Целостность ядра и драйверы" -ForegroundColor White
   Write-Host ""
   Write-Host ":: ВОССТАНОВЛЕНИЕ" -ForegroundColor DarkGray
   Write-Host "  [5] Исправить ошибки и откатить сеть" -ForegroundColor White
   Write-Host ""
+  Write-Host ":: ОФЛАЙН" -ForegroundColor DarkGray
+  Write-Host "  [6] Defender Offline-проверка         [перезагрузка]" -ForegroundColor Yellow
+  Write-Host ""
   Write-Host "  [0] Выход" -ForegroundColor DarkGray
   Write-Host "------------------------------------------------------------" -ForegroundColor DarkYellow
-  $Choice = Read-Host "Выбери действие [0-5]"
+  $Choice = Read-Host "Выбери действие [0-6]"
 
   switch ($Choice.Trim()) {
-    "1" { Invoke-ZondProbe }
+    "1" { Invoke-ZondProbe; Invoke-ZondDeepScan }
     "2" { Invoke-ZondBaseline }
     "3" {
       $PathInput = Read-Host "Перетащи папку, файл или .zip сюда и нажми Enter"
       Invoke-ZondScan $PathInput
     }
-    "4" { Invoke-ZondDeepScan }
+    "4" { Invoke-ZondKernelCheck }
     "5" { Invoke-ZondFix }
+    "6" { Invoke-ZondOfflineScan }
     "0" { exit 0 }
     "q" { exit 0 }
     "Q" { exit 0 }

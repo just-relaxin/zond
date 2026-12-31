@@ -5,10 +5,12 @@ on:
     branches: [main, master]
     paths:
       - "scripts/**"
+      - "tests/**"
       - ".github/workflows/lint.yml"
   pull_request:
     paths:
       - "scripts/**"
+      - "tests/**"
       - ".github/workflows/lint.yml"
   workflow_dispatch:
 
@@ -17,7 +19,7 @@ permissions:
 
 jobs:
   shellcheck:
-    name: Shell (bash -n + ShellCheck)
+    name: Shell (bash -n + ShellCheck + tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,23 +28,22 @@ jobs:
         run: bash -n scripts/zond-linux.sh
 
       - name: Run ShellCheck (errors)
-        uses: ludeeus/action-shellcheck@master
-        with:
-          scandir: ./scripts
-          severity: error
-          additional_arguments: "-x"
+        run: shellcheck -S error -x scripts/zond-linux.sh
 
       - name: Verify embedded Python syntax
         run: |
           python3 - <<'PY'
           import ast, pathlib, re
           sh = pathlib.Path("scripts/zond-linux.sh").read_text(encoding="utf-8")
-          blocks = re.findall(r"python3\b[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", sh, re.S)
+          blocks = re.findall(r"python3\b[^\n]*<<'PYEOF'[^\n]*\n(.*?)\nPYEOF", sh, re.S)
           assert blocks, "No embedded python blocks found"
           for idx, b in enumerate(blocks, 1):
               ast.parse(b)
               print(f"python block {idx}: OK ({len(b.splitlines())} lines)")
           PY
+
+      - name: Run fixture tests
+        run: python3 tests/run_tests.py
 
   psscriptanalyzer:
     name: PowerShell (parser + PSScriptAnalyzer)
